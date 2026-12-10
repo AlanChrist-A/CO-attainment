@@ -30,7 +30,8 @@ Tests and sample workbooks are kept out of git because they contain student data
 
 ## Layout
 
-- `backend/app/parser.py` – finds the component / CO / max-marks header rows and student rows; validation report
+- `backend/app/parser.py` – reads the department TCP layout (CO header row), or any other sheet by finding its max-marks row (e.g. CAMU 'Mark Upload' exports); validation report
+- `backend/app/theory.py` – theory course: merges CAT1, CAT2, A1, A2 and Terminal files by register number
 - `backend/app/engine.py` – vectorised calculation (NumPy), Excel-style rounding
 - `backend/app/writer.py` – adds result sheets with formulas to the uploaded workbook
 - `backend/app/browser.py` – entry point used by the Netlify build

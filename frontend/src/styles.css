@@ -135,7 +135,7 @@ button.link { font: inherit; font-size: 12px; background: none; border: 0; color
   width: 64px; font: inherit; padding: 4px 6px; background: #fffbe6;
   border: 1px solid var(--border-strong); border-radius: 4px;
 }
-.targets input.empty { border-color: var(--bad); }
+.targets input.empty, select.empty { border-color: var(--bad); }
 
 .actions { display: flex; align-items: center; gap: 12px; margin: 4px 0 14px; }
 button.primary {

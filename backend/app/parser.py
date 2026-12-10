@@ -207,13 +207,242 @@ def pick_sheet(grids: dict[str, list[list]]) -> str:
     for name, grid in grids.items():
         if _find_co_row(grid) is not None:
             return name
+    for name, grid in grids.items():
+        if _find_max_row(_pad(grid))[0] is not None:
+            return name
     raise SheetFormatError(
-        "No sheet with a CO header row was found. The sheet needs a row with "
-        "labels like CO1, CO2 ... above the max-marks row."
+        "No marks were found. The sheet needs a row of max marks above the student rows."
     )
 
 
-def parse_workbook(data: bytes, sheet: str | None = None) -> ParsedSheet:
+# ---------------------------------------------------------------------------
+# Generic layout: no CO row. Works from the data itself, not from fixed titles.
+# ---------------------------------------------------------------------------
+
+# A CO written anywhere in a header cell: "CO1", "CO 2", "CO3-100", "C04".
+CO_ANY_RE = re.compile(r"\bC\s*[O0]\s*[-_.]?\s*(\d{1,2})(?!\d)", re.IGNORECASE)
+REG_HEAD_RE = re.compile(r"ROLL|REG|APLN|APPLN|ADMISSION|ENROL|USN|STUDENT\s*ID", re.IGNORECASE)
+NAME_HEAD_RE = re.compile(r"\bNAME\b", re.IGNORECASE)
+ABS_HEAD_RE = re.compile(r"^IS\s*ABS|ABSENT", re.IGNORECASE)
+INELIGIBLE_HEAD_RE = re.compile(r"ELIGIB|DETAIN|DEBAR|WITHHELD", re.IGNORECASE)
+SKIP_HEAD_RE = re.compile(r"TOTAL|%|PERCENT|ATTAIN|RESULT|CONVERT|GRADE|AVERAGE|\bAVG\b|SECTION",
+                          re.IGNORECASE)
+COMPONENT_RE = re.compile(r"^\s*(CAT|CIA|TEST|ASSIGN|A\s*\d|QUIZ|SEMINAR|TERMINAL|END\s*SEM|ESE)",
+                          re.IGNORECASE)
+ID_RE = re.compile(r"^(?=.*\d)[A-Z0-9/-]{6,}$", re.IGNORECASE)  # register / roll numbers
+NO_RE = re.compile(r"^\s*(|0|N|NO|FALSE|-)\s*$", re.IGNORECASE)
+
+
+def _pad(grid: list[list]) -> list[list]:
+    width = max((len(r) for r in grid), default=0)
+    return [list(r) + [""] * (width - len(r)) for r in grid]
+
+
+def _find_max_row(grid: list[list], limit: int = 40) -> tuple[int | None, list[int]]:
+    """The max-marks row: a row whose numbers sit above columns of marks that never exceed them.
+
+    Chosen by data, not by titles, so any heading text works. The row with the most such
+    columns wins (earliest on ties); a question-number row like 1, 2, 3 loses because
+    marks below it go higher than its numbers.
+    """
+    found = []
+    for r in range(min(limit, len(grid) - 1)):
+        below = grid[r + 1:r + 31]
+        # A student row (it has a register number) may not exceed anything below it.
+        student_like = any(ID_RE.match(_text(v)) for v in grid[r][:4])
+        slack = 0 if student_like else None
+        cols = []
+        for c, v in enumerate(grid[r]):
+            mx = _to_float(v)
+            if mx is None or mx <= 0:
+                continue
+            nums = [f for f in (_to_float(row[c]) for row in below) if f is not None]
+            if len(nums) < max(1, len(below) // 3):
+                continue
+            # Allow a few typing errors above max; those are reported later.
+            allowed = slack if slack is not None else max(1, len(nums) // 10)
+            if sum(1 for f in nums if f > mx) <= allowed and max(nums) > 0:
+                cols.append(c)
+        if cols:
+            found.append((student_like, r, cols))
+    # A heading row beats any student row; then the most columns, then the earliest.
+    pool = [f for f in found if not f[0]] or found
+    if not pool:
+        return None, []
+    _, best, best_cols = max(pool, key=lambda f: (len(f[2]), -f[1]))
+    return best, best_cols
+
+
+def _truthy(v) -> bool:
+    return not NO_RE.match(_text(v))
+
+
+def parse_generic(grid: list[list], sheet: str, sheet_names: list[str],
+                  component: str = "") -> ParsedSheet:
+    grid = _pad(grid)
+    max_row, cols = _find_max_row(grid)
+    if max_row is None:
+        raise SheetFormatError(
+            f"Sheet '{sheet}': no max-marks row was found (a row of maximum marks "
+            "above the student rows)."
+        )
+
+    def head(c: int) -> list[str]:
+        return [_text(grid[r][c]) for r in range(max_row) if _text(grid[r][c])]
+
+    issues: list[Issue] = []
+    ignored: list[dict] = []
+
+    # Leave out totals / converted columns, unless they are the only marks (a terminal total).
+    marks_cols = [c for c in cols if not any(SKIP_HEAD_RE.search(h) for h in head(c))]
+    for c in cols:
+        if c not in marks_cols and marks_cols:
+            ignored.append({"from": col_letter(c), "label": " / ".join(head(c)),
+                            "reason": "Total or computed column - not read as marks"})
+    if not marks_cols:
+        marks_cols = cols
+
+    # Component labels inside the sheet (merged header cells are carried right).
+    comp_row = None
+    for r in range(max_row):
+        if sum(1 for c in marks_cols if COMPONENT_RE.match(_text(grid[r][c]))) >= 1:
+            comp_row = r
+            break
+
+    questions: list[Question] = []
+    current = ""
+    no_co = []
+    for c in marks_cols:
+        if comp_row is not None:
+            # carry the last label seen to the left (merged cells)
+            for cc in range(c, -1, -1):
+                t = _text(grid[comp_row][cc])
+                if t:
+                    current = t
+                    break
+        label = current if comp_row is not None else (component or "Marks")
+        co = None
+        for h in head(c):
+            m = CO_ANY_RE.search(h)
+            if m:
+                co = int(m.group(1))
+                break
+        if co is None:
+            no_co.append(col_letter(c))
+        mx = _to_float(grid[max_row][c])
+        questions.append(Question(c, col_letter(c), label, co, mx))
+    if no_co:
+        issues.append(Issue("info", "No CO given in the file for column(s) "
+                                    + ", ".join(no_co) + ". Pick the CO for each question below."))
+
+    # Columns by heading (any wording), with a fallback to the data itself.
+    first_q = marks_cols[0]
+    labels = {c: " ".join(head(c)) for c in range(len(grid[0]) if grid else 0)}
+    reg_col = next((c for c in range(first_q) if REG_HEAD_RE.search(labels[c])), None)
+    name_col = next((c for c in range(first_q) if NAME_HEAD_RE.search(labels[c])
+                     and not REG_HEAD_RE.search(labels[c])), None)
+    abs_col = next((c for c in labels if ABS_HEAD_RE.search(labels[c])), None)
+    inel_col = next((c for c in labels if INELIGIBLE_HEAD_RE.search(labels[c])), None)
+    data_start = max_row + 1
+    sample = grid[data_start:data_start + 10]
+    if reg_col is None or name_col is None:
+        left = [c for c in range(first_q) if c not in (abs_col, inel_col)
+                and any(_text(r[c]) for r in sample)]
+        if reg_col is None and left:
+            reg_col = left[0]
+        if name_col is None:
+            name_col = next((c for c in left if c != reg_col
+                             and any(_text(r[c]) and _to_float(r[c]) is None for r in sample)), None)
+
+    regs, names, rows, mark_rows, absent_rows, removed_rows = [], [], [], [], [], []
+    absent_students, ineligible = [], []
+    over_max = invalid = 0
+    for r in range(data_start, len(grid)):
+        row = grid[r]
+        reg = _text(row[reg_col]) if reg_col is not None else ""
+        name = _text(row[name_col]) if name_col is not None else ""
+        cells = [row[q.col] for q in questions]
+        if not reg and not name and all(_text(v) == "" for v in cells):
+            break
+        is_abs = abs_col is not None and _truthy(row[abs_col])
+        is_inel = inel_col is not None and _truthy(row[inel_col])
+        vals, absent = [], []
+        for q, v in zip(questions, cells):
+            t = _text(v)
+            if is_abs or t == "" or ABSENT_RE.match(t):
+                vals.append(np.nan)
+                absent.append(True)
+                continue
+            f = _to_float(v)
+            absent.append(False)
+            if f is None:
+                invalid += 1
+                if invalid <= MAX_LISTED_ISSUES:
+                    issues.append(Issue("error", f"Not a number: '{t}'", cell_ref(r, q.col)))
+                vals.append(np.nan)
+                continue
+            if f < 0:
+                issues.append(Issue("error", f"Negative mark {f:g}", cell_ref(r, q.col)))
+            elif q.max is not None and f > q.max:
+                over_max += 1
+                if over_max <= MAX_LISTED_ISSUES:
+                    issues.append(Issue("error", f"Mark {f:g} is above max {q.max:g}", cell_ref(r, q.col)))
+            vals.append(f)
+        regs.append(reg or str(len(regs) + 1))
+        names.append(name)
+        rows.append(r)
+        mark_rows.append(vals)
+        absent_rows.append(absent)
+        removed_rows.append(is_inel or any(REMOVED_RE.match(_text(v)) for v in cells))
+        if is_abs:
+            absent_students.append(name or reg)
+        if is_inel:
+            ineligible.append(name or reg)
+
+    if not rows:
+        raise SheetFormatError(f"Sheet '{sheet}': no student rows below the max-marks row.")
+    if over_max > MAX_LISTED_ISSUES:
+        issues.append(Issue("error", f"{over_max - MAX_LISTED_ISSUES} more marks above max not listed"))
+    if invalid > MAX_LISTED_ISSUES:
+        issues.append(Issue("error", f"{invalid - MAX_LISTED_ISSUES} more non-numeric cells not listed"))
+    if absent_students:
+        issues.append(Issue("info", "Marked absent (counted as 0): " + ", ".join(absent_students)))
+    if ineligible:
+        issues.append(Issue("info", "Marked ineligible, removed from the class: " + ", ".join(ineligible)))
+
+    marks = np.array(mark_rows, dtype=float)
+    absent_arr = np.array(absent_rows, dtype=bool)
+    removed = np.array(removed_rows, dtype=bool)
+    blank = int((absent_arr[~removed].any(axis=1)).sum()) - len(absent_students)
+    if blank > 0:
+        issues.append(Issue("warning", f"{blank} student(s) have blank or AB marks (counted as 0)"))
+    seen: dict[str, int] = {}
+    for reg, r in zip(regs, rows):
+        if reg in seen:
+            issues.append(Issue("warning", f"Duplicate Reg No {reg} (rows {seen[reg] + 1} and {r + 1})"))
+        else:
+            seen[reg] = r
+
+    is_terminal = lambda q: bool(TERMINAL_RE.search(q.component))  # noqa: E731
+    ca = [i for i, q in enumerate(questions) if not is_terminal(q)]
+    te = [i for i, q in enumerate(questions) if is_terminal(q)]
+    term_marks = marks[:, te] if te else None
+    term_absent = absent_arr[:, te] if te else None
+    return ParsedSheet(
+        sheet=sheet, sheet_names=sheet_names, component_row=comp_row, co_row=-1,
+        max_row=max_row, reg_col=reg_col, name_col=name_col,
+        questions=[questions[i] for i in ca], regs=regs, names=names, rows=rows,
+        marks=marks[:, ca], absent=absent_arr[:, ca], issues=issues, ignored=ignored,
+        terminal_questions=[questions[i] for i in te], terminal_marks=term_marks,
+        terminal_absent=term_absent, removed=removed,
+    )
+
+
+def parse_workbook(data: bytes, sheet: str | None = None, component: str = "") -> ParsedSheet:
+    """Read one sheet. Sheets with a CO header row use the department layout;
+    any other sheet (e.g. a CAMU 'Mark Upload' export) is read by finding the
+    max-marks row instead. `component` names the marks when the sheet has no
+    component labels of its own (CAT1, A2, Terminal ...)."""
     sheet_names, grids = load_workbook_grids(data)
     if not grids:
         raise SheetFormatError("The workbook has no readable sheets.")
@@ -221,7 +450,10 @@ def parse_workbook(data: bytes, sheet: str | None = None) -> ParsedSheet:
         sheet = pick_sheet(grids)
     if sheet not in grids:
         raise SheetFormatError(f"Sheet '{sheet}' not found.")
-    return parse_grid(grids[sheet], sheet, sheet_names)
+    grid = grids[sheet]
+    if _find_co_row(grid) is not None:
+        return parse_grid(grid, sheet, sheet_names)
+    return parse_generic(grid, sheet, sheet_names, component)
 
 
 def parse_grid(grid: list[list], sheet: str, sheet_names: list[str]) -> ParsedSheet:

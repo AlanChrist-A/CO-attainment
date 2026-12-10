@@ -20,7 +20,7 @@ def analysis_json(p: ParsedSheet) -> dict:
         "sheet": p.sheet,
         "sheet_names": p.sheet_names,
         "header_rows": {"component": None if p.component_row is None else p.component_row + 1,
-                        "co": p.co_row + 1, "max": p.max_row + 1},
+                        "co": None if p.co_row < 0 else p.co_row + 1, "max": p.max_row + 1},
         "questions": [{"letter": q.letter, "component": q.component, "co": q.co, "max": q.max}
                       for q in p.questions],
         "student_count": len(p.regs),
@@ -68,3 +68,12 @@ def result_json(p: ParsedSheet, s: Settings, r: Result) -> dict:
         } for i in range(len(p.regs))],
         "warnings": r.warnings,
     }
+
+
+def theory_analysis_json(m) -> dict:
+    out = analysis_json(m.parsed)
+    out["files"] = m.files
+    out["mismatch"] = m.mismatch
+    out["sources"] = [{"letter": q.letter, "file": m.files[j]["name"], "column": src.letter}
+                      for q, (j, src) in zip(m.parsed.questions + m.parsed.terminal_questions, m.sources)]
+    return out

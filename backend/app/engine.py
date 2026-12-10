@@ -47,6 +47,8 @@ class Settings(BaseModel):
     ela_compare: Literal["exact", "rounded"] = "rounded"
     # Columns without a CO tag (e.g. assignment A1): letter -> COs it is added to.
     untagged_mapping: dict[str, list[int]] = Field(default_factory=dict)
+    # Staff choice of CO per question column (letter -> CO), over what the file says.
+    co_override: dict[str, int] = Field(default_factory=dict)
     # Question columns (letters) the staff chose to leave out.
     excluded_columns: list[str] = Field(default_factory=list)
     # CO number -> action plan text. Missing = default for attained COs, blank otherwise.
@@ -77,6 +79,11 @@ def round_half_up(x: np.ndarray | float, decimals: int):
     return out if isinstance(x, np.ndarray) else float(out)
 
 
+def effective_co(q, settings: Settings) -> int | None:
+    """The staff's CO choice wins over the CO written in the file."""
+    return settings.co_override.get(q.letter, q.co)
+
+
 def co_matrix(parsed: ParsedSheet, settings: Settings) -> np.ndarray:
     """questions x COs matrix of 0/1: which question counts under which CO."""
     k = settings.num_cos
@@ -85,9 +92,10 @@ def co_matrix(parsed: ParsedSheet, settings: Settings) -> np.ndarray:
     for i, q in enumerate(parsed.questions):
         if q.letter in excluded or q.max is None:
             continue
-        if q.co is not None:
-            if 1 <= q.co <= k:
-                m[i, q.co - 1] = 1
+        co = effective_co(q, settings)
+        if co is not None:
+            if 1 <= co <= k:
+                m[i, co - 1] = 1
         else:
             for co in settings.untagged_mapping.get(q.letter, []):
                 if 1 <= co <= k:
@@ -99,14 +107,16 @@ def terminal_matrix(parsed: ParsedSheet, settings: Settings) -> np.ndarray:
     """Terminal columns x COs. A total with no CO tags counts for every CO."""
     tq = parsed.terminal_questions
     m = np.zeros((len(tq), settings.num_cos), dtype=float)
-    split = any(q.co is not None for q in tq)
+    excluded = {c.upper() for c in settings.excluded_columns}
+    split = any(effective_co(q, settings) is not None for q in tq)
     for i, q in enumerate(tq):
-        if q.max is None:
+        if q.max is None or q.letter in excluded:
             continue
+        co = effective_co(q, settings)
         if not split:
             m[i, :] = 1
-        elif q.co is not None and 1 <= q.co <= settings.num_cos:
-            m[i, q.co - 1] = 1
+        elif co is not None and 1 <= co <= settings.num_cos:
+            m[i, co - 1] = 1
     return m
 
 
@@ -223,7 +233,8 @@ def compute(parsed: ParsedSheet, settings: Settings) -> Result:
     if not has_terminal:
         warnings.append("No terminal marks found, so CA + TE and outcomes cannot be calculated.")
     if removed.any():
-        warnings.append(f"{int(removed.sum())} student(s) removed from the class (NA) and not counted.")
+        warnings.append(f"{int(removed.sum())} student(s) removed from the class "
+                        "(NA, ineligible, or missing from an uploaded file) and not counted.")
     if left_internal:
         warnings.append(f"{left_internal} student(s) left out because of blank/AB internal marks.")
     if left_terminal:
@@ -231,11 +242,16 @@ def compute(parsed: ParsedSheet, settings: Settings) -> Result:
 
     excluded = {c.upper() for c in settings.excluded_columns}
     unmapped = [q.letter for q in parsed.questions
-                if q.co is None and q.letter not in excluded
+                if effective_co(q, settings) is None and q.letter not in excluded
                 and not settings.untagged_mapping.get(q.letter)]
     if unmapped:
         warnings.append("Not counted in any CO: " + ", ".join(unmapped))
-    beyond = sorted({q.co for q in parsed.questions if q.co and q.co > k})
+    if any(effective_co(q, settings) is not None for q in tq):
+        t_unmapped = [q.letter for q in tq if effective_co(q, settings) is None
+                      and q.letter not in excluded]
+        if t_unmapped:
+            warnings.append("Terminal columns without a CO, not counted: " + ", ".join(t_unmapped))
+    beyond = sorted({c for q in parsed.questions + tq if (c := effective_co(q, settings)) and c > k})
     if beyond:
         warnings.append("Questions tagged " + ", ".join(f"CO{c}" for c in beyond)
                         + f" are ignored (number of COs is {k}).")
@@ -244,7 +260,7 @@ def compute(parsed: ParsedSheet, settings: Settings) -> Result:
     te_questions = [[q.letter for j, q in enumerate(tq) if tm[j, i]] for i in range(k)]
     mode = "none"
     if has_terminal:
-        mode = "split" if any(q.co is not None for q in tq) else "total"
+        mode = "split" if any(effective_co(q, settings) is not None for q in tq) else "total"
     return Result(
         cos=list(range(1, k + 1)), co_max=co_max.tolist(), co_questions=co_questions,
         raw=raw, pct=pct, included=included, meets=meets, n=n, count=count.tolist(),

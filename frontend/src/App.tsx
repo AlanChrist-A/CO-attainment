@@ -1,25 +1,43 @@
 import { useMemo, useState, type KeyboardEvent } from "react";
 import {
   analyze,
+  analyzeTheory,
   compute,
+  computeTheory,
+  exportTheory,
   exportXlsx,
+  FROM_FILE,
+  THEORY_COMPONENTS,
   type Analysis,
   type ComputeResult,
+  type CourseType,
   type Settings,
+  type TheoryAnalysis,
+  type TheoryFile,
 } from "./api";
+
+const COURSE_TYPES: { value: CourseType; label: string; ready: boolean }[] = [
+  { value: "theory", label: "Theory", ready: true },
+  { value: "tcp", label: "Theory cum practical (TCP)", ready: true },
+  { value: "practical", label: "Practical – coming soon", ready: false },
+  { value: "audit", label: "Audit – coming soon", ready: false },
+];
 
 const fmt = (v: number | null | undefined, dp: number) =>
   v === null || v === undefined ? "–" : v.toFixed(dp);
 
-function defaultSettings(a: Analysis, prev?: Settings): Settings {
-  const num = Math.max(6, ...a.detected_cos);
+function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp"): Settings {
+  const num = Math.max(6, ...a.detected_cos, ...a.terminal.map((q) => q.co ?? 0));
   const untagged: Record<string, number[]> = {};
-  // Assignments default to every CO. Any other untagged column waits for a staff choice.
+  // TCP: assignments default to every CO. Theory: staff pick a CO for every question.
   for (const q of a.questions)
     if (q.co === null)
-      untagged[q.letter] = /^(A\d|ASSIGN|SL)/i.test(q.component)
-        ? Array.from({ length: num }, (_, i) => i + 1)
-        : [];
+      untagged[q.letter] =
+        course === "tcp" && /^(A\d|ASSIGN|SL)/i.test(q.component)
+          ? Array.from({ length: num }, (_, i) => i + 1)
+          : [];
+  const keep = (list: (number | null)[] | undefined, sheet: Record<string, number>) =>
+    Array.from({ length: num }, (_, i) => sheet[String(i + 1)] ?? list?.[i] ?? null);
   return {
     subject_code: prev?.subject_code ?? "",
     subject_name: prev?.subject_name ?? "",
@@ -28,8 +46,8 @@ function defaultSettings(a: Analysis, prev?: Settings): Settings {
     faculty: prev?.faculty ?? "",
     num_cos: num,
     // Staff inputs: prefilled from the sheet's yellow table, otherwise left blank to be typed.
-    ep_by_co: Array.from({ length: num }, (_, i) => a.sheet_ep[String(i + 1)] ?? null),
-    ela: Array.from({ length: num }, (_, i) => a.sheet_ela[String(i + 1)] ?? null),
+    ep_by_co: keep(prev?.ep_by_co, a.sheet_ep),
+    ela: keep(prev?.ela, a.sheet_ela),
     internal_weight: prev?.internal_weight ?? 40,
     operator: prev?.operator ?? ">=",
     terminal_operator: prev?.terminal_operator ?? ">",
@@ -39,13 +57,19 @@ function defaultSettings(a: Analysis, prev?: Settings): Settings {
     ela_compare: prev?.ela_compare ?? "rounded",
     action_plans: {},
     untagged_mapping: untagged,
+    co_override: {},
     excluded_columns: [],
   };
 }
 
+const effectiveCo = (s: Settings, letter: string, co: number | null) => s.co_override[letter] ?? co;
+
 export default function App() {
+  const [course, setCourse] = useState<CourseType | "">("");
   const [file, setFile] = useState<File | null>(null);
-  const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [theoryFiles, setTheoryFiles] = useState<TheoryFile[]>([]);
+  const [continued, setContinued] = useState(false); // staff accepted the student mismatch
+  const [analysis, setAnalysis] = useState<Analysis | TheoryAnalysis | null>(null);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [result, setResult] = useState<ComputeResult | null>(null);
   const [stale, setStale] = useState(false);
@@ -64,6 +88,16 @@ export default function App() {
     }
   }
 
+  function chooseCourse(c: CourseType) {
+    setCourse(c);
+    setFile(null);
+    setTheoryFiles([]);
+    setAnalysis(null);
+    setSettings(null);
+    setResult(null);
+    setError("");
+  }
+
   async function onFile(f: File | null, sheet = "") {
     if (!f) return;
     setFile(f);
@@ -71,7 +105,27 @@ export default function App() {
     const a = await run("analyze", () => analyze(f, sheet));
     if (a) {
       setAnalysis(a);
-      setSettings((prev) => defaultSettings(a, prev ?? undefined));
+      setSettings((prev) => defaultSettings(a, prev ?? undefined, "tcp"));
+    } else {
+      setAnalysis(null);
+    }
+  }
+
+  // Theory: any change to the file list re-reads every file and re-matches students.
+  async function onTheoryFiles(list: TheoryFile[]) {
+    setTheoryFiles(list);
+    setResult(null);
+    setContinued(false);
+    if (!list.length) {
+      setAnalysis(null);
+      return;
+    }
+    const a = await run("analyze", () => analyzeTheory(list));
+    if (a) {
+      setAnalysis(a);
+      // Fill in what was guessed from each file name, so staff see and can change it.
+      setTheoryFiles(list.map((f, i) => ({ ...f, component: f.component || a.files[i]?.component || "", sheet: f.sheet || a.files[i]?.sheet || "" })));
+      setSettings((prev) => defaultSettings(a, prev ?? undefined, "theory"));
     } else {
       setAnalysis(null);
     }
@@ -98,8 +152,10 @@ export default function App() {
   }
 
   async function onCompute() {
-    if (!file || !analysis || !settings) return;
-    const r = await run("compute", () => compute(file, analysis.sheet, settings));
+    if (!analysis || !settings) return;
+    const r = await run("compute", () =>
+      course === "theory" ? computeTheory(theoryFiles, settings) : compute(file!, analysis.sheet, settings),
+    );
     if (r) {
       setResult(r);
       setStale(false);
@@ -107,13 +163,36 @@ export default function App() {
   }
 
   async function onExport() {
-    if (!file || !analysis || !settings) return;
-    await run("export", () => exportXlsx(file, analysis.sheet, settings));
+    if (!analysis || !settings) return;
+    await run("export", () =>
+      course === "theory" ? exportTheory(theoryFiles, settings) : exportXlsx(file!, analysis.sheet, settings),
+    );
   }
 
   const errors = analysis?.issues.filter((i) => i.level === "error").length ?? 0;
   const validTarget = (v: number | null) => v !== null && v >= 0 && v <= 100;
   const targetsReady = !!settings && settings.ep_by_co.every(validTarget) && settings.ela.every(validTarget);
+  const mismatch = course === "theory" && analysis && "mismatch" in analysis ? analysis.mismatch : [];
+  const waitingMismatch = mismatch.length > 0 && !continued;
+  // Theory: every question needs a CO. Terminal: all columns get a CO, or a single total counts for every CO.
+  const unpicked = (() => {
+    if (course !== "theory" || !analysis || !settings) return 0;
+    const off = new Set(settings.excluded_columns);
+    const ca = analysis.questions.filter((q) => !off.has(q.letter) && effectiveCo(settings, q.letter, q.co) === null);
+    const te = analysis.terminal.filter((q) => !off.has(q.letter));
+    const teMissing = te.filter((q) => effectiveCo(settings, q.letter, q.co) === null);
+    const singleTotal = te.length === 1 && teMissing.length === 1;
+    return ca.length + (singleTotal ? 0 : teMissing.length);
+  })();
+  const blocker = errors
+    ? `Fix the ${errors} error(s) in the sheet and upload again.`
+    : waitingMismatch
+      ? "Some students are not in every file – review the list above and press Continue."
+      : unpicked
+        ? `Pick a CO for every question (${unpicked} left).`
+        : !targetsReady
+          ? "Enter EP and ELA (0 to 100) for every CO."
+          : "";
 
   return (
     <div className="page">
@@ -126,8 +205,27 @@ export default function App() {
 
       <section className="card">
         <h2>
-          <span className="step">1</span> Upload marks sheet
+          <span className="step">1</span> Course type and marks
         </h2>
+        <div className="row">
+          <label className="field inline">
+            <span>Course type</span>
+            <select value={course} onChange={(e) => chooseCourse(e.target.value as CourseType)}>
+              <option value="" disabled>
+                Choose…
+              </option>
+              {COURSE_TYPES.map((c) => (
+                <option key={c.value} value={c.value} disabled={!c.ready}>
+                  {c.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {course === "theory" && (
+          <TheoryUpload files={theoryFiles} analysis={analysis as TheoryAnalysis | null} busy={busy} onChange={onTheoryFiles} />
+        )}
+        {course === "tcp" && (
         <label className={`drop ${busy === "analyze" ? "is-busy" : ""}`}>
           <input
             type="file"
@@ -140,10 +238,11 @@ export default function App() {
           <span className="muted small">
             {busy === "analyze"
               ? "Reading the file… the first one can take a few seconds."
-              : "Needs a row of CO tags (CO1, CO2 …) with the max-marks row right below it."}
+              : "The department TCP sheet, or any sheet with a max-marks row above the students."}
           </span>
         </label>
-        {analysis && analysis.sheet_names.length > 1 && (
+        )}
+        {course === "tcp" && analysis && analysis.sheet_names.length > 1 && (
           <div className="row">
             <label className="field inline">
               <span>Sheet</span>
@@ -161,24 +260,22 @@ export default function App() {
 
       {analysis && settings && (
         <>
-          <SheetCheck analysis={analysis} settings={settings} update={update} />
+          {mismatch.length > 0 && (
+            <MismatchCard mismatch={mismatch} continued={continued} onContinue={() => setContinued(true)} />
+          )}
+          <SheetCheck analysis={analysis} settings={settings} update={update} theory={course === "theory"} />
           <SettingsCard settings={settings} update={update} />
 
           <div className="actions">
             <button
               className="primary"
               onClick={onCompute}
-              disabled={busy !== "" || errors > 0 || !targetsReady}
-              title={errors ? "Fix the errors in the sheet first" : ""}
+              disabled={busy !== "" || blocker !== ""}
+              title={blocker}
             >
               {busy === "compute" ? "Calculating…" : "Calculate"}
             </button>
-            {errors > 0 && (
-              <span className="muted small">Fix the {errors} error(s) in the sheet and upload again.</span>
-            )}
-            {errors === 0 && !targetsReady && (
-              <span className="muted small">Enter EP and ELA (0 to 100) for every CO.</span>
-            )}
+            {blocker && <span className="muted small">{blocker}</span>}
           </div>
         </>
       )}
@@ -200,14 +297,167 @@ export default function App() {
   );
 }
 
+function TheoryUpload({
+  files,
+  analysis,
+  busy,
+  onChange,
+}: {
+  files: TheoryFile[];
+  analysis: TheoryAnalysis | null;
+  busy: string;
+  onChange: (list: TheoryFile[]) => void;
+}) {
+  function add(list: FileList | null) {
+    if (!list?.length) return;
+    onChange([...files, ...[...list].map((file) => ({ file, sheet: "", component: "" }))]);
+  }
+  function patch(i: number, p: Partial<TheoryFile>) {
+    onChange(files.map((f, j) => (j === i ? { ...f, ...p } : f)));
+  }
+  return (
+    <>
+      <label className={`drop ${busy === "analyze" ? "is-busy" : ""}`}>
+        <input
+          type="file"
+          accept=".xlsx,.xlsm"
+          multiple
+          onChange={(e) => {
+            add(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        <span>Add CAT1, CAT2, Assignment 1, Assignment 2 and Terminal files – or one combined workbook</span>
+        <span className="muted small">
+          {busy === "analyze"
+            ? "Reading the files… the first one can take a few seconds."
+            : "You can upload what you have so far. Without terminal marks only CA is shown."}
+        </span>
+      </label>
+      {files.length > 0 && (
+        <div className="table-wrap">
+          <table className="grid compact">
+            <thead>
+              <tr>
+                <th>File</th>
+                <th>Holds</th>
+                <th>Sheet</th>
+                <th>Students</th>
+                <th>Questions</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {files.map((f, i) => {
+                const info = analysis?.files[i];
+                return (
+                  <tr key={`${f.file.name}-${i}`}>
+                    <td>{f.file.name}</td>
+                    <td>
+                      <select
+                        value={f.component}
+                        className={f.component ? "" : "empty"}
+                        onChange={(e) => patch(i, { component: e.target.value })}
+                        aria-label={`What ${f.file.name} holds`}
+                      >
+                        <option value="">Choose…</option>
+                        {THEORY_COMPONENTS.map((c) => (
+                          <option key={c} value={c}>
+                            {c === "A1" ? "Assignment 1" : c === "A2" ? "Assignment 2" : c}
+                          </option>
+                        ))}
+                        <option value={FROM_FILE}>Several (labelled in the file)</option>
+                      </select>
+                    </td>
+                    <td>
+                      {info && info.sheet_names.length > 1 ? (
+                        <select value={f.sheet || info.sheet} onChange={(e) => patch(i, { sheet: e.target.value })}>
+                          {info.sheet_names.map((s) => (
+                            <option key={s}>{s}</option>
+                          ))}
+                        </select>
+                      ) : (
+                        info?.sheet ?? "–"
+                      )}
+                    </td>
+                    <td className="num">{info?.students ?? "–"}</td>
+                    <td className="num">{info?.questions ?? "–"}</td>
+                    <td>
+                      <button className="link" onClick={() => onChange(files.filter((_, j) => j !== i))}>
+                        remove
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </>
+  );
+}
+
+function MismatchCard({
+  mismatch,
+  continued,
+  onContinue,
+}: {
+  mismatch: TheoryAnalysis["mismatch"];
+  continued: boolean;
+  onContinue: () => void;
+}) {
+  return (
+    <section className="card">
+      <div className="alert warn">
+        <strong>{mismatch.length} student(s) are not in every uploaded file.</strong> If you continue, they are
+        removed from the class (N) and not counted.
+      </div>
+      <div className="table-wrap">
+        <table className="grid compact">
+          <thead>
+            <tr>
+              <th>Reg. No</th>
+              <th>Name</th>
+              <th>Missing from</th>
+            </tr>
+          </thead>
+          <tbody>
+            {mismatch.map((m) => (
+              <tr key={m.reg}>
+                <td>
+                  <code>{m.reg}</code>
+                </td>
+                <td>{m.name}</td>
+                <td>{m.missing_from.join(", ")}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="actions">
+        {continued ? (
+          <span className="muted small">Continuing without these students.</span>
+        ) : (
+          <button className="primary" onClick={onContinue}>
+            Continue without them
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function SheetCheck({
   analysis,
   settings,
   update,
+  theory,
 }: {
-  analysis: Analysis;
+  analysis: Analysis | TheoryAnalysis;
   settings: Settings;
   update: (p: Partial<Settings>) => void;
+  theory: boolean;
 }) {
   const a = analysis;
   const excluded = new Set(settings.excluded_columns);
@@ -226,6 +476,16 @@ function SheetCheck({
     update({ untagged_mapping: { ...settings.untagged_mapping, [letter]: next } });
   }
 
+  function pickCo(letter: string, value: string) {
+    const next = { ...settings.co_override };
+    if (value === "") delete next[letter];
+    else next[letter] = Number(value);
+    update({ co_override: next });
+  }
+
+  const sources = new Map(("sources" in a ? a.sources : []).map((s) => [s.letter, s]));
+  const rows = theory ? [...a.questions, ...a.terminal] : a.questions;
+
   function setAll(letter: string, on: boolean) {
     update({ untagged_mapping: { ...settings.untagged_mapping, [letter]: on ? coList : [] } });
   }
@@ -242,10 +502,14 @@ function SheetCheck({
         <span className="step">2</span> Check what was read
       </h2>
       <p className="facts">
-        Sheet <strong>{a.sheet}</strong> · <strong>{a.student_count}</strong> students ·{" "}
+        {theory ? "Merged" : "Sheet"} <strong>{a.sheet}</strong> · <strong>{a.student_count}</strong> students ·{" "}
         <strong>{a.questions.length}</strong> question columns (
-        {comps.map(([c, n]) => `${c}: ${n}`).join(", ")}) · header rows{" "}
-        {a.header_rows.component ?? "–"} / {a.header_rows.co} / {a.header_rows.max} · terminal:{" "}
+        {comps.map(([c, n]) => `${c}: ${n}`).join(", ")}){!theory && (
+          <>
+            {" "}· header rows {a.header_rows.component ?? "–"} / {a.header_rows.co ?? "–"} / {a.header_rows.max}
+          </>
+        )}{" "}
+        · terminal:{" "}
         <strong>
           {a.terminal.length === 0
             ? "not found"
@@ -278,13 +542,14 @@ function SheetCheck({
             <tr>
               <th>Use</th>
               <th>Column</th>
+              {theory && <th>From</th>}
               <th>Component</th>
               <th>CO</th>
               <th>Max</th>
             </tr>
           </thead>
           <tbody>
-            {a.questions.map((q) => {
+            {rows.map((q) => {
               const off = excluded.has(q.letter);
               const mapped = settings.untagged_mapping[q.letter] ?? [];
               return (
@@ -300,9 +565,29 @@ function SheetCheck({
                   <td>
                     <code>{q.letter}</code>
                   </td>
+                  {theory && (
+                    <td className="muted small">
+                      {sources.get(q.letter) ? `${sources.get(q.letter)!.file} · ${sources.get(q.letter)!.column}` : ""}
+                    </td>
+                  )}
                   <td>{q.component}</td>
                   <td>
-                    {q.co !== null ? (
+                    {theory ? (
+                      <select
+                        value={effectiveCo(settings, q.letter, q.co) ?? ""}
+                        className={effectiveCo(settings, q.letter, q.co) === null && !off ? "empty" : ""}
+                        disabled={off}
+                        onChange={(e) => pickCo(q.letter, e.target.value)}
+                        aria-label={`CO for column ${q.letter}`}
+                      >
+                        <option value="">{q.co === null ? "Pick CO" : `CO${q.co} (from file)`}</option>
+                        {coList.map((c) => (
+                          <option key={c} value={c}>
+                            CO{c}
+                          </option>
+                        ))}
+                      </select>
+                    ) : q.co !== null ? (
                       `CO${q.co}`
                     ) : (
                       <div className="chips">
@@ -335,7 +620,9 @@ function SheetCheck({
         </table>
       </div>
       <p className="muted small">
-        Columns without a CO tag (like an assignment) are added in full to each CO you pick.
+        {theory
+          ? "The CO written in the file is used unless you pick another one. Terminal: give every column a CO, or upload a single total that counts for every CO."
+          : "Columns without a CO tag (like an assignment) are added in full to each CO you pick."}
       </p>
     </section>
   );

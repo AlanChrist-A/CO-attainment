@@ -5,7 +5,7 @@ export type Question = { letter: string; component: string; co: number | null; m
 export type Analysis = {
   sheet: string;
   sheet_names: string[];
-  header_rows: { component: number | null; co: number; max: number };
+  header_rows: { component: number | null; co: number | null; max: number };
   questions: Question[];
   student_count: number;
   detected_cos: number[];
@@ -14,6 +14,19 @@ export type Analysis = {
   terminal: Question[];
   sheet_ep: Record<string, number>;
   sheet_ela: Record<string, number>;
+};
+
+export type CourseType = "tcp" | "theory" | "practical" | "audit";
+
+export const THEORY_COMPONENTS = ["CAT1", "A1", "CAT2", "A2", "Terminal"] as const;
+export const FROM_FILE = "From file";
+
+export type TheoryFile = { file: File; sheet: string; component: string };
+
+export type TheoryAnalysis = Analysis & {
+  files: { name: string; sheet: string; sheet_names: string[]; component: string; students: number; questions: number }[];
+  mismatch: { reg: string; name: string; missing_from: string[] }[];
+  sources: { letter: string; file: string; column: string }[];
 };
 
 export type Settings = {
@@ -34,6 +47,7 @@ export type Settings = {
   ela_compare: "exact" | "rounded";
   action_plans: Record<number, string>;
   untagged_mapping: Record<string, number[]>;
+  co_override: Record<string, number>;
   excluded_columns: string[];
 };
 
@@ -99,10 +113,14 @@ function send<T>(message: object, transfer: Transferable[] = []): Promise<T> {
 // Start loading now so the first upload is quicker. A failure is reported on that upload.
 send({ kind: "boot" }).catch(() => {});
 
+function check(file: File) {
+  if (!/\.(xlsx|xlsm)$/i.test(file.name)) throw new Error(`${file.name}: please upload an Excel .xlsx file.`);
+  if (file.size === 0) throw new Error(`${file.name} is empty.`);
+  if (file.size > MAX_UPLOAD) throw new Error(`${file.name} is larger than 15 MB.`);
+}
+
 async function run<T>(kind: string, file: File, sheet: string, settings?: Settings): Promise<T> {
-  if (!/\.(xlsx|xlsm)$/i.test(file.name)) throw new Error("Please upload an Excel .xlsx file.");
-  if (file.size === 0) throw new Error("The file is empty.");
-  if (file.size > MAX_UPLOAD) throw new Error("File is larger than 15 MB.");
+  check(file);
   const buffer = await file.arrayBuffer();
   return send<T>({ kind, buffer, sheet, settings: settings ? JSON.stringify(settings) : "{}" }, [buffer]);
 }
@@ -111,16 +129,40 @@ export const analyze = (file: File, sheet = "") => run<Analysis>("analyze", file
 
 export const compute = (file: File, sheet: string, s: Settings) => run<ComputeResult>("compute", file, sheet, s);
 
+async function runTheory<T>(kind: string, files: TheoryFile[], settings?: Settings): Promise<T> {
+  files.forEach((f) => check(f.file));
+  const buffers = await Promise.all(files.map((f) => f.file.arrayBuffer()));
+  const meta = files.map((f) => ({ name: f.file.name, sheet: f.sheet, component: f.component }));
+  return send<T>(
+    { kind, buffers, files: JSON.stringify(meta), settings: settings ? JSON.stringify(settings) : "{}" },
+    buffers,
+  );
+}
+
+export const analyzeTheory = (files: TheoryFile[]) => runTheory<TheoryAnalysis>("analyze", files);
+
+export const computeTheory = (files: TheoryFile[], s: Settings) => runTheory<ComputeResult>("compute", files, s);
+
+export async function exportTheory(files: TheoryFile[], s: Settings) {
+  const bytes = await runTheory<Uint8Array>("export", files, s);
+  const stem = (s.subject_code || "Theory").replace(/[^\w\-. ]/g, "_");
+  download(bytes, `${stem}_CO_attainment.xlsx`);
+}
+
 export async function exportXlsx(file: File, sheet: string, s: Settings) {
   const bytes = await run<Uint8Array>("export", file, sheet, s);
+  const stem = file.name.replace(/\.[^.]+$/, "").replace(/[^\w\-. ]/g, "_");
+  download(bytes, `${stem}_CO_attainment.xlsx`);
+}
+
+function download(bytes: Uint8Array, name: string) {
   const blob = new Blob([bytes], {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   });
-  const stem = file.name.replace(/\.[^.]+$/, "").replace(/[^\w\-. ]/g, "_");
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${stem}_CO_attainment.xlsx`;
+  a.download = name;
   a.click();
   URL.revokeObjectURL(url);
 }
