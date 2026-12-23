@@ -149,25 +149,38 @@ const MIN_TEXT_ITEMS = 8; // a page with fewer text pieces than this is treated 
 const MAX_OCR_PAGES = 40;
 const OCR_SCALE = 3;
 
-// Reads a page picture with OCR (self-hosted, runs in the browser). Positions are turned into PDF points so the
-// same parser works for scanned and text PDFs.
+// Reads page pictures with OCR (self-hosted, runs in the browser). Positions are turned into PDF points so the
+// same parser works for scanned and text PDFs. Each worker reads one page at a time on one core, so a few workers
+// read pages side by side.
 async function ocrPages(
   doc: { getPage: (n: number) => Promise<any> }, // eslint-disable-line @typescript-eslint/no-explicit-any
   numbers: number[],
-  progress: (done: number, total: number) => void,
+  progress: (msg: string) => void,
 ): Promise<Map<number, Item[]>> {
-  const worker = new Worker(new URL("./ocr.worker.ts", import.meta.url), { type: "module" });
-  const read = (rgba: Uint8ClampedArray, w: number, h: number) =>
+  const cores = navigator.hardwareConcurrency || 2;
+  const count = Math.max(1, Math.min(numbers.length, 3, cores - 1)); // shortcut: 3 caps memory (~250 MB each)
+  const workers = Array.from({ length: count }, () => new Worker(new URL("./ocr.worker.ts", import.meta.url), { type: "module" }));
+  const read = (worker: Worker, rgba: Uint8ClampedArray, w: number, h: number) =>
     new Promise<Item[]>((resolve, reject) => {
       worker.onmessage = ({ data }) => (data.error ? reject(new Error(data.error)) : resolve(data.items));
       worker.onerror = () => reject(new Error("The text reader could not start. Reload the page and try again."));
       worker.postMessage({ rgba, w, h, scale: OCR_SCALE }, [rgba.buffer]);
     });
   const out = new Map<number, Item[]>();
-  try {
-    let done = 0;
-    progress(0, numbers.length);
-    for (const n of numbers) {
+  const queue = [...numbers];
+  const started = performance.now();
+  const total = numbers.length;
+  const report = () => {
+    const done = out.size;
+    if (!done) return progress(`Reading ${total} scanned page${total > 1 ? "s" : ""}… the first time takes longer while the text reader downloads.`);
+    // Pages run `count` at a time: time per round of pages, times the rounds, less the time already spent.
+    const elapsed = performance.now() - started;
+    const left = Math.round(((elapsed / Math.ceil(done / count)) * Math.ceil(total / count) - elapsed) / 60000);
+    const eta = left >= 1 ? `about ${left} min left` : "almost done";
+    progress(done < total ? `Read ${done} of ${total} scanned pages – ${eta}…` : "Finding the course details…");
+  };
+  async function loop(worker: Worker) {
+    for (let n = queue.shift(); n !== undefined; n = queue.shift()) {
       const page = await doc.getPage(n);
       const vp = page.getViewport({ scale: OCR_SCALE });
       const canvas = document.createElement("canvas");
@@ -178,11 +191,15 @@ async function ocrPages(
       await page.render({ canvasContext: g, viewport: vp, intent: "print" }).promise;
       const img = g.getImageData(0, 0, canvas.width, canvas.height);
       canvas.width = canvas.height = 0;
-      out.set(n, await read(img.data, img.width, img.height));
-      progress(++done, numbers.length);
+      out.set(n, await read(worker, img.data, img.width, img.height));
+      report();
     }
+  }
+  try {
+    report();
+    await Promise.all(workers.map(loop));
   } finally {
-    worker.terminate();
+    workers.forEach((w) => w.terminate());
   }
   return out;
 }
@@ -219,7 +236,7 @@ export async function readSyllabus(file: File, progress: (msg: string) => void =
         throw new Error(
           `${file.name} has ${images.length} pages that are pictures. Reading that many would take too long – upload only the pages of your course.`,
         );
-      const read = await ocrPages(doc, images, (d, t) => progress(`Reading scanned page ${Math.min(d + 1, t)} of ${t}…`));
+      const read = await ocrPages(doc, images, progress);
       read.forEach((items, n) => (pages[n - 1] = items));
     }
     if (!pages.some((p) => p.length)) throw new Error(`No text could be read from ${file.name}. Fill in the details below by hand.`);

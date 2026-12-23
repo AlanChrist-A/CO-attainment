@@ -1,4 +1,4 @@
-import { useMemo, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import {
   analyze,
   analyzeTheory,
@@ -49,7 +49,7 @@ function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp
   return {
     subject_code: prev?.subject_code ?? "",
     subject_name: prev?.subject_name ?? "",
-    academic_year: prev?.academic_year ?? "",
+    academic_year: prev?.academic_year ?? currentAcademicYear(),
     semester: prev?.semester ?? "",
     faculty: prev?.faculty ?? "",
     num_cos: num,
@@ -63,11 +63,17 @@ function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp
     absent_policy: prev?.absent_policy ?? "zero",
     terminal_absent_policy: prev?.terminal_absent_policy ?? "exclude",
     ela_compare: prev?.ela_compare ?? "rounded",
-    action_plans: {},
+    action_plans: prev?.action_plans ?? {}, // remarks survive uploading the marks again
     untagged_mapping: untagged,
     co_override: {},
     excluded_columns: [],
   };
+}
+
+// The academic year starts in June: Dec 2026 → "2026-27", Mar 2027 → "2026-27".
+function currentAcademicYear(d = new Date()): string {
+  const start = d.getMonth() >= 5 ? d.getFullYear() : d.getFullYear() - 1;
+  return `${start}-${String((start + 1) % 100).padStart(2, "0")}`;
 }
 
 const effectiveCo = (s: Settings, letter: string, co: number | null) => s.co_override[letter] ?? co;
@@ -99,18 +105,49 @@ function withSyllabus(s: Settings, c: SyllabusCourse, minCos = 0): Settings {
   };
 }
 
+// Syllabus, course type and settings (with remarks) are kept in this browser, so a reload loses nothing typed.
+// Marks are never stored: they are uploaded again.
+const DRAFT_KEY = "co-attainment-draft";
+type Draft = {
+  course: CourseType | "";
+  syllabus: { file: string; data: Syllabus } | null;
+  pick: SyllabusCourse | null;
+  settings: Settings | null;
+};
+const saved: Draft | null = (() => {
+  try {
+    return JSON.parse(localStorage.getItem(DRAFT_KEY) ?? "null");
+  } catch {
+    return null;
+  }
+})();
+
 export default function App() {
-  const [course, setCourse] = useState<CourseType | "">("");
+  const [course, setCourse] = useState<CourseType | "">(saved?.course ?? "");
   const [file, setFile] = useState<File | null>(null);
   const [theoryFiles, setTheoryFiles] = useState<TheoryFile[]>([]);
   const [continued, setContinued] = useState(false); // staff accepted the student mismatch
   const [analysis, setAnalysis] = useState<Analysis | TheoryAnalysis | null>(null);
-  const [settings, setSettings] = useState<Settings | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(saved?.settings ?? null);
   const [result, setResult] = useState<ComputeResult | null>(null);
   const [stale, setStale] = useState(false);
   const [busy, setBusy] = useState<"" | "analyze" | "compute" | "export" | "syllabus">("");
-  const [syllabus, setSyllabus] = useState<{ file: string; data: Syllabus } | null>(null);
-  const [pick, setPick] = useState<SyllabusCourse | null>(null); // the course chosen from the syllabus
+  const [syllabus, setSyllabus] = useState<{ file: string; data: Syllabus } | null>(saved?.syllabus ?? null);
+  const [pick, setPick] = useState<SyllabusCourse | null>(saved?.pick ?? null); // the course chosen from the syllabus
+  const [restored] = useState(!!saved?.course || !!saved?.syllabus);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DRAFT_KEY, JSON.stringify({ course, syllabus, pick, settings } satisfies Draft));
+    } catch {
+      // storage full or blocked: the page still works, it just won't remember
+    }
+  }, [course, syllabus, pick, settings]);
+
+  function startOver() {
+    localStorage.removeItem(DRAFT_KEY);
+    window.location.reload();
+  }
   const [syllabusMsg, setSyllabusMsg] = useState("");
   const [error, setError] = useState("");
 
@@ -326,6 +363,14 @@ export default function App() {
         )}
       </section>
 
+      {restored && !analysis && (
+        <div className="alert info">
+          Your syllabus, settings and remarks from last time are kept – upload the marks again to continue.{" "}
+          <button className="link" onClick={startOver}>
+            Start over
+          </button>
+        </div>
+      )}
       {error && <div className="alert error">{error}</div>}
 
       {analysis && settings && (

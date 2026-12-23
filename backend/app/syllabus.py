@@ -110,6 +110,9 @@ _TO_DIGIT = str.maketrans("OoIlSBZ", "0011582")
 _TO_LETTER = str.maketrans("01582746", "OISBZTAG")
 
 
+_SEMESTERS = ["First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth"]
+
+
 def _repair_code(text: str) -> str | None:
     """Text recognition mixes up look-alike characters (22IT260 -> 221T260, 2217260). Put them back by the code's shape:
     two digits, two letters, then three letters or digits."""
@@ -271,9 +274,14 @@ def _tps_digits(ln: list[Tok]) -> list[Tok]:
 
 def _pattern(lines: list[list[Tok]], c: Course) -> bool:
     """Assessment pattern: a 'TPS' row of 1..n under each component, then one row per CO."""
+    small = lambda t: INT_RE.match(t.text) and 1 <= int(t.text) <= 6  # noqa: E731
     for i, ln in enumerate(lines):
         ln = _tps_digits(ln)
-        ints = [t for t in ln if INT_RE.match(t.text) and 1 <= int(t.text) <= 6]
+        # Scans read each cell on its own, so one TPS row can come out as two lines a few points apart.
+        nxt = lines[i + 1] if i + 1 < len(lines) else []
+        if nxt and 0 < ln[0].y - nxt[0].y < 9 and sum(map(bool, map(small, nxt))) >= max(3, len(nxt) - 1):
+            ln = sorted(ln + nxt, key=lambda t: t.x)
+        ints = [t for t in ln if small(t)]
         if len(ints) < 4 or len(ints) < len(ln) - 3:
             continue
         runs: list[list[Tok]] = []  # 1, 2, 3 ... then back to 1: one run per component
@@ -427,7 +435,9 @@ def parse_syllabus(pages: list[list]) -> dict:
     out = []
     for c in courses:
         c.cos.sort(key=lambda d: d["co"])
-        c.semester = sem.get(c.code, "")
+        # Not listed (a single-course PDF): the code's first digit is the semester (22IT260 -> Second)
+        m = re.match(r"\d\d[A-Z]{2}([1-8])\d\d$", c.code)
+        c.semester = sem.get(c.code) or (_SEMESTERS[int(m[1]) - 1] if m else "")
         c.course_type = _course_type(c, kind.get(c.code, ""))
         c.ca_weight = weight.get(c.code)
         if not c.cos:

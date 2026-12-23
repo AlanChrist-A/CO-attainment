@@ -71,6 +71,7 @@ code { font: 12.5px ui-monospace, "Cascadia Mono", Consolas, monospace; color: v
 .alert { border-radius: var(--radius); padding: 10px 14px; margin-bottom: 14px; border: 1px solid; }
 .alert.error { background: var(--bad-soft); border-color: #f2c6c2; color: var(--bad); }
 .alert.warn { background: var(--warn-soft); border-color: #f0dcae; color: var(--warn); margin: 12px 0; }
+.alert.info { background: var(--bg, #f7f7f8); border-color: var(--border); color: var(--text); }
 
 .issues { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 4px; }
 .issues li { display: flex; gap: 8px; align-items: baseline; font-size: 13px; }
