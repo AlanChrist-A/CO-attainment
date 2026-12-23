@@ -34,7 +34,7 @@ async def _read(file: UploadFile) -> bytes:
     name = (file.filename or "").lower()
     if not name.endswith(ALLOWED):
         raise HTTPException(400, "Please upload an Excel .xlsx file.")
-    data = await file.read()
+    data = await file.read(MAX_UPLOAD + 1)  # never hold more than the limit in memory
     if len(data) > MAX_UPLOAD:
         raise HTTPException(413, "File is larger than 15 MB.")
     if not data:

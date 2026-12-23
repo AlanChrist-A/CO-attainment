@@ -1,3 +1,5 @@
+import type { Item } from "./ocr";
+
 export type Issue = { level: "error" | "warning" | "info"; message: string; cell: string | null };
 
 export type Question = { letter: string; component: string; co: number | null; max: number | null };
@@ -17,6 +19,23 @@ export type Analysis = {
 };
 
 export type CourseType = "tcp" | "theory" | "practical" | "audit";
+
+export type SyllabusCourse = {
+  code: string;
+  name: string;
+  category: string;
+  ltpc: (number | null)[];
+  course_type: CourseType | "";
+  semester: string;
+  ca_weight: number | null; // CA marks out of 100, when the PDF has the scheme of examinations
+  cos: { co: number; tps: number | null; ep: number | null; ela: number | null; ep_grade: string | null }[];
+  pattern: Record<string, Record<string, number>>; // component -> CO -> % of that component
+  designers: string[];
+  page: number;
+  notes: string[];
+};
+
+export type Syllabus = { pages: number; courses: SyllabusCourse[] };
 
 export const THEORY_COMPONENTS = ["CAT1", "A1", "CAT2", "A2", "Terminal"] as const;
 export const FROM_FILE = "From file";
@@ -123,6 +142,98 @@ async function run<T>(kind: string, file: File, sheet: string, settings?: Settin
   check(file);
   const buffer = await file.arrayBuffer();
   return send<T>({ kind, buffer, sheet, settings: settings ? JSON.stringify(settings) : "{}" }, [buffer]);
+}
+
+const MAX_PDF = 40 * 1024 * 1024;
+const MIN_TEXT_ITEMS = 8; // a page with fewer text pieces than this is treated as an image
+const MAX_OCR_PAGES = 40;
+const OCR_SCALE = 3;
+
+// Reads a page picture with OCR (self-hosted, runs in the browser). Positions are turned into PDF points so the
+// same parser works for scanned and text PDFs.
+async function ocrPages(
+  doc: { getPage: (n: number) => Promise<any> }, // eslint-disable-line @typescript-eslint/no-explicit-any
+  numbers: number[],
+  progress: (done: number, total: number) => void,
+): Promise<Map<number, Item[]>> {
+  const worker = new Worker(new URL("./ocr.worker.ts", import.meta.url), { type: "module" });
+  const read = (rgba: Uint8ClampedArray, w: number, h: number) =>
+    new Promise<Item[]>((resolve, reject) => {
+      worker.onmessage = ({ data }) => (data.error ? reject(new Error(data.error)) : resolve(data.items));
+      worker.onerror = () => reject(new Error("The text reader could not start. Reload the page and try again."));
+      worker.postMessage({ rgba, w, h, scale: OCR_SCALE }, [rgba.buffer]);
+    });
+  const out = new Map<number, Item[]>();
+  try {
+    let done = 0;
+    progress(0, numbers.length);
+    for (const n of numbers) {
+      const page = await doc.getPage(n);
+      const vp = page.getViewport({ scale: OCR_SCALE });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.ceil(vp.width);
+      canvas.height = Math.ceil(vp.height);
+      const g = canvas.getContext("2d", { willReadFrequently: true })!;
+      // "print" draws without animation frames, which stop while the tab is in the background.
+      await page.render({ canvasContext: g, viewport: vp, intent: "print" }).promise;
+      const img = g.getImageData(0, 0, canvas.width, canvas.height);
+      canvas.width = canvas.height = 0;
+      out.set(n, await read(img.data, img.width, img.height));
+      progress(++done, numbers.length);
+    }
+  } finally {
+    worker.terminate();
+  }
+  return out;
+}
+
+/** Read a syllabus PDF: pdf.js pulls out the text with positions, Python finds the course details. */
+export async function readSyllabus(file: File, progress: (msg: string) => void = () => {}): Promise<Syllabus> {
+  if (!/\.pdf$/i.test(file.name)) throw new Error(`${file.name}: please upload the syllabus as a PDF.`);
+  if (file.size > MAX_PDF) throw new Error(`${file.name} is larger than 40 MB.`);
+  const pdfjs = await import("pdfjs-dist");
+  const { default: workerSrc } = await import("pdfjs-dist/build/pdf.worker.min.mjs?url");
+  pdfjs.GlobalWorkerOptions.workerSrc = workerSrc;
+  let doc;
+  try {
+    doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  } catch {
+    throw new Error(`${file.name} could not be opened as a PDF.`);
+  }
+  try {
+    const pages: Item[][] = [];
+    for (let p = 1; p <= doc.numPages; p++) {
+      const content = await (await doc.getPage(p)).getTextContent();
+      pages.push(
+        content.items.flatMap((i) =>
+          "str" in i && i.str.trim()
+            ? [[i.str, +i.transform[4].toFixed(1), +i.transform[5].toFixed(1), +i.width.toFixed(1), +(i.height || 0).toFixed(1)] as Item]
+            : [],
+        ),
+      );
+    }
+    // Pages that have no (or hardly any) text are pictures: read them with OCR.
+    const images = pages.flatMap((items, i) => (items.length < MIN_TEXT_ITEMS ? [i + 1] : []));
+    if (images.length) {
+      if (images.length > MAX_OCR_PAGES)
+        throw new Error(
+          `${file.name} has ${images.length} pages that are pictures. Reading that many would take too long – upload only the pages of your course.`,
+        );
+      const read = await ocrPages(doc, images, (d, t) => progress(`Reading scanned page ${Math.min(d + 1, t)} of ${t}…`));
+      read.forEach((items, n) => (pages[n - 1] = items));
+    }
+    if (!pages.some((p) => p.length)) throw new Error(`No text could be read from ${file.name}. Fill in the details below by hand.`);
+    progress("Finding the course details…");
+    const result = await send<Syllabus>({ kind: "syllabus", pages: JSON.stringify(pages) });
+    if (!result.courses.length) throw new Error(`No course was found in ${file.name}. Fill in the details below by hand.`);
+    if (images.length)
+      result.courses.forEach((c) =>
+        c.notes.unshift("Read from a scanned picture – check every value, text recognition can make mistakes."),
+      );
+    return result;
+  } finally {
+    await doc.destroy();
+  }
 }
 
 export const analyze = (file: File, sheet = "") => run<Analysis>("analyze", file, sheet);

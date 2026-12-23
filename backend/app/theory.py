@@ -184,13 +184,13 @@ def merge_files(files: list[FileIn]) -> Merged:
         merged_q.append(Question(c, col_letter(c), q.component, q.co, q.max))
     ca_merged, te_merged = merged_q[:len(ca_q)], merged_q[len(ca_q):]
 
-    def stack(cols, abs_, width):
+    def stack(cols, abs_):
         if not cols:
             return np.zeros((n, 0)), np.zeros((n, 0), dtype=bool)
         return np.column_stack(cols), np.column_stack(abs_)
 
-    marks, absent = stack(ca_cols, ca_abs, len(ca_q))
-    t_marks, t_absent = stack(te_cols, te_abs, len(te_q))
+    marks, absent = stack(ca_cols, ca_abs)
+    t_marks, t_absent = stack(te_cols, te_abs)
     if not merged_q:
         raise SheetFormatError("No marks were found in the uploaded files.")
 
@@ -203,6 +203,14 @@ def merge_files(files: list[FileIn]) -> Merged:
         removed=removed,
     )
     return Merged(parsed, infos, mismatch, ca_src + te_src, parsed_list)
+
+
+def _put(ws, r: int, c: int, v):
+    """Write a value; text that starts with '=' stays text instead of becoming a live formula."""
+    cell = ws.cell(r, c, v)
+    if isinstance(v, str) and v.startswith("="):
+        cell.data_type = "s"
+    return cell
 
 
 def _safe_title(name: str, used: set[str]) -> str:
@@ -231,7 +239,7 @@ def build_workbook(files: list[FileIn], m: Merged, settings: Settings) -> bytes:
     for q in p.questions + p.terminal_questions:
         c = q.col + 1
         co = effective_co(q, settings)
-        ws.cell(1, c, q.component)
+        _put(ws, 1, c, q.component)
         ws.cell(2, c, f"CO{co}" if co else "")
         ws.cell(3, c, q.max)
     for r in range(1, 4):
@@ -241,8 +249,8 @@ def build_workbook(files: list[FileIn], m: Merged, settings: Settings) -> bytes:
             ws.cell(r, c).alignment = Alignment(horizontal="center")
     for s in range(len(p.regs)):
         r = FIRST_DATA_ROW + s + 1
-        ws.cell(r, 1, p.regs[s])
-        ws.cell(r, 2, p.names[s])
+        _put(ws, r, 1, p.regs[s])
+        _put(ws, r, 2, p.names[s])
         for qs, marks in ((p.questions, p.marks), (p.terminal_questions, p.terminal_marks)):
             for i, q in enumerate(qs):
                 v = marks[s, i]
@@ -262,7 +270,7 @@ def build_workbook(files: list[FileIn], m: Merged, settings: Settings) -> bytes:
         for r, row in enumerate(grid, start=1):
             for c, v in enumerate(row, start=1):
                 if v not in (None, ""):
-                    cs.cell(r, c, v)
+                    _put(cs, r, c, v)
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()

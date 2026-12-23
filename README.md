@@ -32,8 +32,9 @@ Tests and sample workbooks are kept out of git because they contain student data
 
 - `backend/app/parser.py` – reads the department TCP layout (CO header row), or any other sheet by finding its max-marks row (e.g. CAMU 'Mark Upload' exports); validation report
 - `backend/app/theory.py` – theory course: merges CAT1, CAT2, A1, A2 and Terminal files by register number
+- `backend/app/syllabus.py` – reads a TCE syllabus PDF (one course or the whole department book): code, name, course type, COs with EP / ELA, assessment pattern, course designers; pdf.js extracts the text in the browser
 - `backend/app/engine.py` – vectorised calculation (NumPy), Excel-style rounding
-- `backend/app/writer.py` – adds result sheets with formulas to the uploaded workbook
+- `backend/app/writer.py` – adds result sheets with formulas (CO Calculation, CO Attainment with remarks, CO Charts, CO Report) to the uploaded workbook
 - `backend/app/browser.py` – entry point used by the Netlify build
 - `backend/app/main.py` – optional FastAPI server for a later hosted backend
 - `frontend/src/py.worker.ts` – loads and runs the Python code in the browser

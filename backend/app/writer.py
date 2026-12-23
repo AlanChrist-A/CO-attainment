@@ -1,8 +1,9 @@
 """Write results back into the uploaded workbook as live Excel formulas.
 
-The original sheets are left untouched. Three sheets are added:
+The original sheets are left untouched. Four sheets are added:
   - "CO Calculation": per-student CO marks, CO % and terminal %
-  - "CO Attainment":  per-CO class working (COUNTIF, CA, TE, CA + TE, outcome)
+  - "CO Attainment":  per-CO class working (COUNTIF, CA, TE, CA + TE, outcome, remarks)
+  - "CO Charts":      attained vs not attained (doughnut) and % of students meeting EP per CO (only when terminal marks exist)
   - "CO Report":      the one-page form staff print and sign
 Settings (EP, weights, ELA) live in cells, so staff can change them in Excel
 and everything recalculates.
@@ -13,12 +14,16 @@ from __future__ import annotations
 import io
 
 from openpyxl import load_workbook
+from openpyxl.chart import BarChart, DoughnutChart, Reference
+from openpyxl.chart.label import DataLabelList
+from openpyxl.chart.series import DataPoint, SeriesLabel
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter as L
 from openpyxl.worksheet.properties import PageSetupProperties
 
 from .engine import Result, Settings
 from .parser import ParsedSheet
+from .theory import _put
 
 CALC = "CO Calculation"
 SUMMARY = "CO Attainment"
@@ -192,7 +197,7 @@ def build_output(data: bytes, parsed: ParsedSheet, settings: Settings, result: R
     th = 12
     heads = ["CO", "Max marks", "EP %", "ELA %", "Students meeting EP (CA)", "CA %",
              "CA weighted", "Students meeting EP (TE)", "TE %", "TE weighted",
-             "CA + TE", "Outcome", "Action plan"]
+             "CA + TE", "Outcome", "Remarks / steps to be taken"]
     for j, h in enumerate(heads, start=1):
         c = ss.cell(th, j, h)
         c.font = BOLD
@@ -223,7 +228,7 @@ def build_output(data: bytes, parsed: ParsedSheet, settings: Settings, result: R
             result.action_plans[i],
         ]
         for j, v in enumerate(vals, start=1):
-            c = ss.cell(r, j, v)
+            c = _put(ss, r, j, v) if j == 13 else ss.cell(r, j, v)  # 13: remarks typed by staff
             c.border = BOX
             c.alignment = LEFT if j == 13 else CENTER
             if j in (6, 7, 9, 10, 11):
@@ -247,6 +252,9 @@ def build_output(data: bytes, parsed: ParsedSheet, settings: Settings, result: R
     for c, w in zip("BCDEFGHIJKLM", (10, 7, 7, 12, 9, 10, 12, 9, 10, 9, 14, 36)):
         ss.column_dimensions[c].width = w
 
+    # ---------------- CO Charts ----------------
+    _charts(wb, summary_name, th + 1, th + k, has_te)
+
     # ---------------- CO Report (print and sign) ----------------
     rp = wb.create_sheet(_unique(wb, REPORT))
     sm = _q(summary_name)
@@ -257,7 +265,7 @@ def build_output(data: bytes, parsed: ParsedSheet, settings: Settings, result: R
     for r, (lab, val) in enumerate([("Course Code & Name", course), ("Academic Year / Semester", year_sem),
                                     ("Course Faculty", settings.faculty)], start=1):
         rp.cell(r, 1, f"{lab}  :").font = BOLD
-        rp.cell(r, 2, val)
+        _put(rp, r, 2, val)
         rp.merge_cells(start_row=r, start_column=2, end_row=r, end_column=last_col)
         rp.row_dimensions[r].height = 20
 
@@ -331,3 +339,70 @@ def build_output(data: bytes, parsed: ParsedSheet, settings: Settings, result: R
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
+
+
+OK_HEX, BAD_HEX, CA_HEX, TE_HEX = "1E7A46", "B3261E", "1F5F8B", "8FB3CF"
+
+
+def _charts(wb, summary_name: str, first: int, last: int, has_te: bool) -> None:
+    """Native Excel charts that read the CO Attainment sheet, so they follow any change made there."""
+    if not has_te:  # without terminal marks there is no attained / not attained outcome and the bars show CA only
+        return
+    cs = wb.create_sheet(_unique(wb, "CO Charts"))
+    sm = _q(summary_name)
+    cs["A1"] = "CO charts"
+    cs["A1"].font = TITLE
+    cs["A2"] = "Read from the CO Attainment sheet - they update when that sheet changes."
+    cs["A2"].font = MUTED
+    outcome = f"{sm}$L${first}:$L${last}"
+    cs["A4"], cs["B4"] = "Outcome", "COs"
+    cs["A5"], cs["B5"] = "Attained", f'=COUNTIF({outcome},"Attained")'
+    cs["A6"], cs["B6"] = "Not attained", f'=COUNTIF({outcome},"Not Attained")'
+    cs["A7"], cs["B7"] = "No outcome yet", f"=ROWS({outcome})-B5-B6"
+    for r in range(4, 8):
+        for c in (1, 2):
+            cs.cell(r, c).border = BOX
+            if r == 4:
+                cs.cell(r, c).font = BOLD
+                cs.cell(r, c).fill = HEAD_FILL
+    cs.column_dimensions["A"].width = 18
+
+    pie = DoughnutChart(holeSize=55)
+    pie.title = "COs attained"
+    pie.add_data(Reference(cs, min_col=2, min_row=4, max_row=6), titles_from_data=True)
+    pie.set_categories(Reference(cs, min_col=1, min_row=5, max_row=6))
+    series = pie.series[0]
+    for i, color in enumerate((OK_HEX, BAD_HEX)):
+        pt = DataPoint(idx=i)
+        pt.graphicalProperties.solidFill = color
+        pt.graphicalProperties.line.solidFill = "FFFFFF"
+        series.dPt.append(pt)
+    pie.dataLabels = DataLabelList()
+    pie.dataLabels.showVal = True
+    pie.height, pie.width = 8, 10
+    cs.add_chart(pie, "D4")
+
+    ws = wb[summary_name]
+    bar = BarChart()
+    bar.type = "col"
+    bar.grouping = "clustered"
+    bar.title = "Students who reached EP, per CO (%)"
+    bar.y_axis.title = "% of students"
+    bar.y_axis.scaling.min = 0
+    bar.y_axis.scaling.max = 100
+    bar.x_axis.delete = False  # openpyxl hides axes by default; Excel then shows none
+    bar.y_axis.delete = False
+    cols = [(6, "CA - students meeting EP", CA_HEX), (9, "Terminal - students meeting EP", TE_HEX)]
+    for col, name, color in cols:
+        bar.add_data(Reference(ws, min_col=col, min_row=first, max_row=last), titles_from_data=False)
+        ser = bar.series[-1]
+        ser.tx = SeriesLabel(v=name)
+        ser.graphicalProperties.solidFill = color
+        ser.graphicalProperties.line.solidFill = color
+    bar.set_categories(Reference(ws, min_col=1, min_row=first, max_row=last))
+    bar.dataLabels = DataLabelList()
+    bar.dataLabels.showVal = True
+    bar.dataLabels.numFmt = "0"
+    bar.legend.position = "b"
+    bar.height, bar.width = 9, 18
+    cs.add_chart(bar, "D21")

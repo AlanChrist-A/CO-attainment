@@ -277,6 +277,40 @@ def _truthy(v) -> bool:
     return not NO_RE.match(_text(v))
 
 
+def _read_mark(q: Question, v, r: int, issues: list[Issue], count: dict) -> tuple[float, bool]:
+    """One mark cell -> (value or NaN, blank/absent). Problems are listed, up to MAX_LISTED_ISSUES of each kind."""
+    t = _text(v)
+    if t == "" or ABSENT_RE.match(t):
+        return np.nan, True
+    f = _to_float(v)
+    if f is None:
+        count["invalid"] += 1
+        if count["invalid"] <= MAX_LISTED_ISSUES:
+            issues.append(Issue("error", f"Not a number: '{t}'", cell_ref(r, q.col)))
+        return np.nan, False
+    if f < 0:
+        issues.append(Issue("error", f"Negative mark {f:g}", cell_ref(r, q.col)))
+    elif q.max is not None and f > q.max:
+        count["over"] += 1
+        if count["over"] <= MAX_LISTED_ISSUES:
+            issues.append(Issue("error", f"Mark {f:g} is above max {q.max:g}", cell_ref(r, q.col)))
+    return f, False
+
+
+def _finish_issues(issues: list[Issue], count: dict, regs: list[str], rows: list[int], reg_col: int | None) -> None:
+    if count["over"] > MAX_LISTED_ISSUES:
+        issues.append(Issue("error", f"{count['over'] - MAX_LISTED_ISSUES} more marks above max not listed"))
+    if count["invalid"] > MAX_LISTED_ISSUES:
+        issues.append(Issue("error", f"{count['invalid'] - MAX_LISTED_ISSUES} more non-numeric cells not listed"))
+    seen: dict[str, int] = {}
+    for reg, r in zip(regs, rows):
+        if reg in seen:
+            issues.append(Issue("warning", f"Duplicate Reg No {reg} (rows {seen[reg] + 1} and {r + 1})",
+                                cell_ref(r, reg_col or 0)))
+        else:
+            seen[reg] = r
+
+
 def parse_generic(grid: list[list], sheet: str, sheet_names: list[str],
                   component: str = "") -> ParsedSheet:
     grid = _pad(grid)
@@ -356,7 +390,7 @@ def parse_generic(grid: list[list], sheet: str, sheet_names: list[str],
 
     regs, names, rows, mark_rows, absent_rows, removed_rows = [], [], [], [], [], []
     absent_students, ineligible = [], []
-    over_max = invalid = 0
+    count = {"over": 0, "invalid": 0}
     for r in range(data_start, len(grid)):
         row = grid[r]
         reg = _text(row[reg_col]) if reg_col is not None else ""
@@ -366,33 +400,13 @@ def parse_generic(grid: list[list], sheet: str, sheet_names: list[str],
             break
         is_abs = abs_col is not None and _truthy(row[abs_col])
         is_inel = inel_col is not None and _truthy(row[inel_col])
-        vals, absent = [], []
-        for q, v in zip(questions, cells):
-            t = _text(v)
-            if is_abs or t == "" or ABSENT_RE.match(t):
-                vals.append(np.nan)
-                absent.append(True)
-                continue
-            f = _to_float(v)
-            absent.append(False)
-            if f is None:
-                invalid += 1
-                if invalid <= MAX_LISTED_ISSUES:
-                    issues.append(Issue("error", f"Not a number: '{t}'", cell_ref(r, q.col)))
-                vals.append(np.nan)
-                continue
-            if f < 0:
-                issues.append(Issue("error", f"Negative mark {f:g}", cell_ref(r, q.col)))
-            elif q.max is not None and f > q.max:
-                over_max += 1
-                if over_max <= MAX_LISTED_ISSUES:
-                    issues.append(Issue("error", f"Mark {f:g} is above max {q.max:g}", cell_ref(r, q.col)))
-            vals.append(f)
+        pairs = [(np.nan, True) if is_abs else _read_mark(q, v, r, issues, count)
+                 for q, v in zip(questions, cells)]
         regs.append(reg or str(len(regs) + 1))
         names.append(name)
         rows.append(r)
-        mark_rows.append(vals)
-        absent_rows.append(absent)
+        mark_rows.append([p[0] for p in pairs])
+        absent_rows.append([p[1] for p in pairs])
         removed_rows.append(is_inel or any(REMOVED_RE.match(_text(v)) for v in cells))
         if is_abs:
             absent_students.append(name or reg)
@@ -401,10 +415,7 @@ def parse_generic(grid: list[list], sheet: str, sheet_names: list[str],
 
     if not rows:
         raise SheetFormatError(f"Sheet '{sheet}': no student rows below the max-marks row.")
-    if over_max > MAX_LISTED_ISSUES:
-        issues.append(Issue("error", f"{over_max - MAX_LISTED_ISSUES} more marks above max not listed"))
-    if invalid > MAX_LISTED_ISSUES:
-        issues.append(Issue("error", f"{invalid - MAX_LISTED_ISSUES} more non-numeric cells not listed"))
+    _finish_issues(issues, count, regs, rows, reg_col)
     if absent_students:
         issues.append(Issue("info", "Marked absent (counted as 0): " + ", ".join(absent_students)))
     if ineligible:
@@ -416,12 +427,6 @@ def parse_generic(grid: list[list], sheet: str, sheet_names: list[str],
     blank = int((absent_arr[~removed].any(axis=1)).sum()) - len(absent_students)
     if blank > 0:
         issues.append(Issue("warning", f"{blank} student(s) have blank or AB marks (counted as 0)"))
-    seen: dict[str, int] = {}
-    for reg, r in zip(regs, rows):
-        if reg in seen:
-            issues.append(Issue("warning", f"Duplicate Reg No {reg} (rows {seen[reg] + 1} and {r + 1})"))
-        else:
-            seen[reg] = r
 
     is_terminal = lambda q: bool(TERMINAL_RE.search(q.component))  # noqa: E731
     ca = [i for i, q in enumerate(questions) if not is_terminal(q)]
@@ -457,8 +462,8 @@ def parse_workbook(data: bytes, sheet: str | None = None, component: str = "") -
 
 
 def parse_grid(grid: list[list], sheet: str, sheet_names: list[str]) -> ParsedSheet:
-    width = max((len(r) for r in grid), default=0)
-    grid = [list(r) + [""] * (width - len(r)) for r in grid]
+    grid = _pad(grid)
+    width = len(grid[0]) if grid else 0
 
     co_row = _find_co_row(grid)
     if co_row is None:
@@ -559,26 +564,7 @@ def parse_grid(grid: list[list], sheet: str, sheet_names: list[str]) -> ParsedSh
     for q in terminal:
         if q.max is None:
             issues.append(Issue("error", "Terminal max marks missing", cell_ref(max_row, q.col)))
-    over_max = invalid = 0
-
-    def read(q: Question, v, r: int) -> tuple[float, bool]:
-        nonlocal over_max, invalid
-        t = _text(v)
-        if t == "" or ABSENT_RE.match(t):
-            return np.nan, True
-        f = _to_float(v)
-        if f is None:
-            invalid += 1
-            if invalid <= MAX_LISTED_ISSUES:
-                issues.append(Issue("error", f"Not a number: '{t}'", cell_ref(r, q.col)))
-            return np.nan, False
-        if f < 0:
-            issues.append(Issue("error", f"Negative mark {f:g}", cell_ref(r, q.col)))
-        elif q.max is not None and f > q.max:
-            over_max += 1
-            if over_max <= MAX_LISTED_ISSUES:
-                issues.append(Issue("error", f"Mark {f:g} is above max {q.max:g}", cell_ref(r, q.col)))
-        return f, False
+    count = {"over": 0, "invalid": 0}
 
     for r in range(data_start, len(grid)):
         row = grid[r]
@@ -587,8 +573,8 @@ def parse_grid(grid: list[list], sheet: str, sheet_names: list[str]) -> ParsedSh
         cells = [row[c] for c in qcols]
         if not reg and not name and all(_text(v) == "" for v in cells):
             break  # first empty row ends the student list
-        pairs = [read(q, v, r) for q, v in zip(questions, cells)]
-        term_pairs = [read(q, row[q.col], r) for q in terminal]
+        pairs = [_read_mark(q, v, r, issues, count) for q, v in zip(questions, cells)]
+        term_pairs = [_read_mark(q, row[q.col], r, issues, count) for q in terminal]
         regs.append(reg or str(len(regs) + 1))
         names.append(name)
         rows.append(r)
@@ -601,10 +587,7 @@ def parse_grid(grid: list[list], sheet: str, sheet_names: list[str]) -> ParsedSh
 
     if not rows:
         raise SheetFormatError("No student rows were found below the max-marks row.")
-    if over_max > MAX_LISTED_ISSUES:
-        issues.append(Issue("error", f"{over_max - MAX_LISTED_ISSUES} more marks above max not listed"))
-    if invalid > MAX_LISTED_ISSUES:
-        issues.append(Issue("error", f"{invalid - MAX_LISTED_ISSUES} more non-numeric cells not listed"))
+    _finish_issues(issues, count, regs, rows, reg_col)
 
     marks = np.array(mark_rows, dtype=float)
     absent_arr = np.array(absent_rows, dtype=bool)
@@ -628,14 +611,6 @@ def parse_grid(grid: list[list], sheet: str, sheet_names: list[str]) -> ParsedSh
             shown = ", ".join(f"{names[i] or regs[i]} (row {rows[i] + 1})" for i in missing[:5])
             more = f" and {len(missing) - 5} more" if len(missing) > 5 else ""
             issues.append(Issue("warning", f"No terminal mark for {len(missing)} student(s): {shown}{more}"))
-
-    seen: dict[str, int] = {}
-    for reg, r in zip(regs, rows):
-        if reg in seen:
-            issues.append(Issue("warning", f"Duplicate Reg No {reg} (rows {seen[reg] + 1} and {r + 1})",
-                                cell_ref(r, reg_col or 0)))
-        else:
-            seen[reg] = r
 
     untagged = [q.letter for q in questions if q.co is None]
     if untagged:

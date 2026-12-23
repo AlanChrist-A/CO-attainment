@@ -7,14 +7,19 @@ import {
   exportTheory,
   exportXlsx,
   FROM_FILE,
+  readSyllabus,
   THEORY_COMPONENTS,
   type Analysis,
   type ComputeResult,
   type CourseType,
   type Settings,
+  type Syllabus,
+  type SyllabusCourse,
   type TheoryAnalysis,
   type TheoryFile,
 } from "./api";
+
+const COMPONENT_LABEL: Record<string, string> = { A1: "Assignment 1", A2: "Assignment 2" };
 
 const COURSE_TYPES: { value: CourseType; label: string; ready: boolean }[] = [
   { value: "theory", label: "Theory", ready: true },
@@ -26,8 +31,10 @@ const COURSE_TYPES: { value: CourseType; label: string; ready: boolean }[] = [
 const fmt = (v: number | null | undefined, dp: number) =>
   v === null || v === undefined ? "–" : v.toFixed(dp);
 
-function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp"): Settings {
-  const num = Math.max(6, ...a.detected_cos, ...a.terminal.map((q) => q.co ?? 0));
+const highestCo = (a: Analysis) => Math.max(0, ...a.detected_cos, ...a.terminal.map((q) => q.co ?? 0));
+
+function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp", fromSyllabus = false): Settings {
+  const num = Math.max(prev?.num_cos ?? 6, highestCo(a));
   const untagged: Record<string, number[]> = {};
   // TCP: assignments default to every CO. Theory: staff pick a CO for every question.
   for (const q of a.questions)
@@ -36,8 +43,9 @@ function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp
         course === "tcp" && /^(A\d|ASSIGN|SL)/i.test(q.component)
           ? Array.from({ length: num }, (_, i) => i + 1)
           : [];
+  // EP / ELA typed in the sheet's yellow table are used, unless they came from the syllabus.
   const keep = (list: (number | null)[] | undefined, sheet: Record<string, number>) =>
-    Array.from({ length: num }, (_, i) => sheet[String(i + 1)] ?? list?.[i] ?? null);
+    Array.from({ length: num }, (_, i) => (fromSyllabus ? list?.[i] : sheet[String(i + 1)] ?? list?.[i]) ?? null);
   return {
     subject_code: prev?.subject_code ?? "",
     subject_name: prev?.subject_name ?? "",
@@ -64,6 +72,33 @@ function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp
 
 const effectiveCo = (s: Settings, letter: string, co: number | null) => s.co_override[letter] ?? co;
 
+const DEFAULT_WEIGHT: Partial<Record<CourseType, number>> = { theory: 40, tcp: 50 };
+
+/** Fill the subject settings from the chosen syllabus course. Everything stays editable. */
+function withSyllabus(s: Settings, c: SyllabusCourse, minCos = 0): Settings {
+  const num = Math.min(12, Math.max(minCos, ...c.cos.map((d) => d.co), 1));
+  const pick = (key: "ep" | "ela", list: (number | null)[]) =>
+    Array.from({ length: num }, (_, i) => {
+      const d = c.cos.find((x) => x.co === i + 1);
+      return d ? d[key] : list[i] ?? null;
+    });
+  const weight = c.ca_weight ?? (c.course_type ? DEFAULT_WEIGHT[c.course_type] : undefined);
+  return {
+    ...s,
+    subject_code: c.code || s.subject_code,
+    subject_name: c.name || s.subject_name,
+    semester: c.semester || s.semester,
+    faculty: s.faculty || c.designers[0] || "",
+    num_cos: c.cos.length ? num : s.num_cos,
+    ep_by_co: c.cos.length ? pick("ep", s.ep_by_co) : s.ep_by_co,
+    ela: c.cos.length ? pick("ela", s.ela) : s.ela,
+    internal_weight: weight ?? s.internal_weight,
+    untagged_mapping: Object.fromEntries(
+      Object.entries(s.untagged_mapping).map(([k, v]) => [k, v.filter((x) => x <= num)]),
+    ),
+  };
+}
+
 export default function App() {
   const [course, setCourse] = useState<CourseType | "">("");
   const [file, setFile] = useState<File | null>(null);
@@ -73,7 +108,10 @@ export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [result, setResult] = useState<ComputeResult | null>(null);
   const [stale, setStale] = useState(false);
-  const [busy, setBusy] = useState<"" | "analyze" | "compute" | "export">("");
+  const [busy, setBusy] = useState<"" | "analyze" | "compute" | "export" | "syllabus">("");
+  const [syllabus, setSyllabus] = useState<{ file: string; data: Syllabus } | null>(null);
+  const [pick, setPick] = useState<SyllabusCourse | null>(null); // the course chosen from the syllabus
+  const [syllabusMsg, setSyllabusMsg] = useState("");
   const [error, setError] = useState("");
 
   async function run<T>(kind: typeof busy, fn: () => Promise<T>): Promise<T | undefined> {
@@ -86,6 +124,29 @@ export default function App() {
     } finally {
       setBusy("");
     }
+  }
+
+  async function onSyllabus(f: File | null) {
+    if (!f) return;
+    const data = await run("syllabus", () => readSyllabus(f, setSyllabusMsg));
+    if (!data) return;
+    setSyllabus({ file: f.name, data });
+    // One course: use it. Several (the department book): preselect one whose code is in the file name.
+    const byName = data.courses.find((c) => f.name.toUpperCase().includes(c.code));
+    if (data.courses.length === 1 || byName) chooseSyllabusCourse(byName ?? data.courses[0]);
+    else setPick(null);
+  }
+
+  function chooseSyllabusCourse(c: SyllabusCourse | null) {
+    setPick(c);
+    if (!c) return;
+    // The syllabus decides the course type; staff can still change it in the list.
+    if ((c.course_type === "theory" || c.course_type === "tcp") && c.course_type !== course) {
+      chooseCourse(c.course_type);
+      return; // marks are uploaded after this, and take the syllabus values then
+    }
+    setSettings((s) => (s ? withSyllabus(s, c, analysis ? highestCo(analysis) : 0) : s));
+    if (result) setStale(true);
   }
 
   function chooseCourse(c: CourseType) {
@@ -105,7 +166,7 @@ export default function App() {
     const a = await run("analyze", () => analyze(f, sheet));
     if (a) {
       setAnalysis(a);
-      setSettings((prev) => defaultSettings(a, prev ?? undefined, "tcp"));
+      setSettings((prev) => fill(defaultSettings(a, prev ?? undefined, "tcp", !!pick), a, !prev));
     } else {
       setAnalysis(null);
     }
@@ -125,10 +186,15 @@ export default function App() {
       setAnalysis(a);
       // Fill in what was guessed from each file name, so staff see and can change it.
       setTheoryFiles(list.map((f, i) => ({ ...f, component: f.component || a.files[i]?.component || "", sheet: f.sheet || a.files[i]?.sheet || "" })));
-      setSettings((prev) => defaultSettings(a, prev ?? undefined, "theory"));
+      setSettings((prev) => fill(defaultSettings(a, prev ?? undefined, "theory", !!pick), a, !prev));
     } else {
       setAnalysis(null);
     }
+  }
+
+  // First settings for this course: take what the syllabus gives.
+  function fill(s: Settings, a: Analysis, first: boolean) {
+    return pick && first ? withSyllabus(s, pick, highestCo(a)) : s;
   }
 
   function update(patch: Partial<Settings>) {
@@ -199,14 +265,22 @@ export default function App() {
       <header className="top">
         <div>
           <h1>CO Attainment</h1>
-          <p className="muted">Internal + terminal attainment and the staff CO report</p>
         </div>
       </header>
 
       <section className="card">
         <h2>
-          <span className="step">1</span> Course type and marks
+          <span className="step">1</span> Syllabus, course type and marks
         </h2>
+        <SyllabusPick
+          syllabus={syllabus}
+          pick={pick}
+          course={course}
+          busy={busy}
+          message={syllabusMsg}
+          onFile={onSyllabus}
+          onPick={chooseSyllabusCourse}
+        />
         <div className="row">
           <label className="field inline">
             <span>Course type</span>
@@ -235,11 +309,7 @@ export default function App() {
           <span>
             {file ? <strong>{file.name}</strong> : "Choose the department marks sheet (.xlsx)"}
           </span>
-          <span className="muted small">
-            {busy === "analyze"
-              ? "Reading the file… the first one can take a few seconds."
-              : "The department TCP sheet, or any sheet with a max-marks row above the students."}
-          </span>
+          {busy === "analyze" && <span className="muted small">Reading the file… the first one can take a few seconds.</span>}
         </label>
         )}
         {course === "tcp" && analysis && analysis.sheet_names.length > 1 && (
@@ -264,7 +334,10 @@ export default function App() {
             <MismatchCard mismatch={mismatch} continued={continued} onContinue={() => setContinued(true)} />
           )}
           <SheetCheck analysis={analysis} settings={settings} update={update} theory={course === "theory"} />
-          <SettingsCard settings={settings} update={update} />
+          <SettingsCard settings={settings} update={update} designers={pick?.designers ?? []} fromSyllabus={!!pick} />
+          {pick && Object.keys(pick.pattern).length > 0 && (
+            <SplitCheck analysis={analysis} settings={settings} course={pick} theory={course === "theory"} />
+          )}
 
           <div className="actions">
             <button
@@ -290,10 +363,126 @@ export default function App() {
         />
       )}
 
-      {result?.has_terminal && settings && (
-        <Report result={result} settings={settings} stale={stale} setPlan={setPlan} />
+      {result && settings && <Charts result={result} settings={settings} stale={stale} />}
+
+      {result && settings && (
+        <Report result={result} settings={settings} stale={stale} busy={busy} setPlan={setPlan} onExport={onExport} />
       )}
     </div>
+  );
+}
+
+const TYPE_LABEL: Record<string, string> = {
+  theory: "Theory",
+  tcp: "Theory cum practical",
+  practical: "Practical",
+  audit: "Audit",
+};
+
+function SyllabusPick({
+  syllabus,
+  pick,
+  course,
+  busy,
+  message,
+  onFile,
+  onPick,
+}: {
+  syllabus: { file: string; data: Syllabus } | null;
+  pick: SyllabusCourse | null;
+  course: CourseType | "";
+  busy: string;
+  message: string;
+  onFile: (f: File | null) => void;
+  onPick: (c: SyllabusCourse | null) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const courses = syllabus?.data.courses ?? [];
+  const q = query.trim().toLowerCase();
+  const shown = courses.filter((c) => !q || `${c.code} ${c.name}`.toLowerCase().includes(q));
+  const unsupported = pick && pick.course_type && pick.course_type !== "theory" && pick.course_type !== "tcp";
+  const otherType = pick && pick.course_type && !unsupported && pick.course_type !== course;
+  return (
+    <>
+      <label className={`drop ${busy === "syllabus" ? "is-busy" : ""}`}>
+        <input
+          type="file"
+          accept=".pdf,application/pdf"
+          onChange={(e) => {
+            onFile(e.target.files?.[0] ?? null);
+            e.target.value = "";
+          }}
+        />
+        <span>{syllabus ? <strong>{syllabus.file}</strong> : "Upload the course syllabus (PDF) – optional"}</span>
+        <span className="muted small">
+          {busy === "syllabus"
+            ? message || "Reading the syllabus…"
+            : "Text or scanned picture. Fills in the subject code, name, semester, faculty, COs with EP and ELA, and the CA / terminal split. You can change any of them."}
+        </span>
+      </label>
+      {courses.length > 1 && (
+        <div className="row">
+          <label className="field inline">
+            <span>Course ({courses.length} in this PDF)</span>
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Search code or name"
+              aria-label="Search courses in the syllabus"
+            />
+          </label>
+          <select
+            value={pick?.code ?? ""}
+            className={pick ? "" : "empty"}
+            onChange={(e) => onPick(courses.find((c) => c.code === e.target.value) ?? null)}
+            aria-label="Course from the syllabus"
+          >
+            <option value="">Choose your course…</option>
+            {shown.map((c) => (
+              <option key={`${c.code}-${c.page}`} value={c.code}>
+                {c.code} – {c.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+      {pick && (
+        <div className="syllabus-facts">
+          <p className="facts">
+            <strong>
+              {pick.code} {pick.name}
+            </strong>
+            {pick.course_type && <> · {TYPE_LABEL[pick.course_type]}</>}
+            {pick.category && <> · {pick.category}</>}
+            {pick.ltpc[0] !== null && <> · L T P {pick.ltpc.slice(0, 3).join(" ")}, {pick.ltpc[3]} credits</>}
+            {pick.semester && <> · {pick.semester} semester</>}
+            {" "}· {pick.cos.length} COs{pick.designers.length > 0 && <> · {pick.designers.length} course designer(s)</>}
+          </p>
+          {unsupported && (
+            <div className="alert warn">
+              This syllabus is for a {TYPE_LABEL[pick.course_type]} course, which is not supported yet. Choose the course
+              type below.
+            </div>
+          )}
+          {otherType && course && (
+            <div className="alert warn">
+              The syllabus says this is a {TYPE_LABEL[pick.course_type]} course, but the course type below is set to{" "}
+              {TYPE_LABEL[course]}.
+            </div>
+          )}
+          {pick.notes.length > 0 && (
+            <ul className="issues">
+              {pick.notes.map((n, i) => (
+                <li key={i} className="warning">
+                  <span className="tag">check</span>
+                  {n}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -363,7 +552,7 @@ function TheoryUpload({
                         <option value="">Choose…</option>
                         {THEORY_COMPONENTS.map((c) => (
                           <option key={c} value={c}>
-                            {c === "A1" ? "Assignment 1" : c === "A2" ? "Assignment 2" : c}
+                            {COMPONENT_LABEL[c] ?? c}
                           </option>
                         ))}
                         <option value={FROM_FILE}>Several (labelled in the file)</option>
@@ -628,6 +817,130 @@ function SheetCheck({
   );
 }
 
+
+/** Component name in the marks (CAT 1, Assignment1, TERMINAL …) in the syllabus's terms. */
+function splitKey(component: string): string {
+  const t = component.toUpperCase();
+  if (/TERMINAL|END\s*SEM/.test(t)) return "Terminal";
+  const cat = t.match(/(?:CAT|TEST)\s*-?\s*([12])/);
+  if (cat) return `CAT${cat[1]}`;
+  const asg = t.match(/^(?:A|ASSIGN\w*)\s*-?\s*([12])$/);
+  return asg ? `A${asg[1]}` : t;
+}
+
+/**
+ * The syllabus's Assessment Pattern gives each CO a % of every component (out of 100).
+ * Converted to the paper's actual total (e.g. CAT out of 60) and compared with the
+ * question marks tagged to each CO. Only a warning – staff decide.
+ */
+function SplitCheck({
+  analysis: a,
+  settings: s,
+  course,
+  theory,
+}: {
+  analysis: Analysis | TheoryAnalysis;
+  settings: Settings;
+  course: SyllabusCourse;
+  theory: boolean;
+}) {
+  const off = new Set(s.excluded_columns);
+  const rows = [...a.questions, ...a.terminal].filter((q) => !off.has(q.letter));
+  const comps = THEORY_COMPONENTS.filter((c) => course.pattern[c]).flatMap((comp) => {
+    const qs = rows.filter((q) => splitKey(q.component) === comp);
+    const tagged = qs.filter((q) => effectiveCo(s, q.letter, q.co) !== null);
+    if (!qs.length) return [];
+    const total = qs.reduce((t, q) => t + (q.max ?? 0), 0);
+    const got: Record<number, number> = {};
+    for (const q of tagged) {
+      const co = effectiveCo(s, q.letter, q.co)!;
+      got[co] = (got[co] ?? 0) + (q.max ?? 0);
+    }
+    return [{ comp, total, got, partial: tagged.length < qs.length, none: tagged.length === 0 }];
+  });
+  const cos = Array.from({ length: s.num_cos }, (_, i) => i + 1);
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const differs = comps.some(
+    (c) => !c.none && cos.some((co) => Math.abs(((course.pattern[c.comp][co] ?? 0) * c.total) / 100 - (c.got[co] ?? 0)) > 1),
+  );
+  const skipped = THEORY_COMPONENTS.filter((c) => course.pattern[c] && !comps.some((x) => x.comp === c));
+  return (
+    <section className="card">
+      <h2>Mark split check (syllabus vs uploaded marks)</h2>
+      <p className="muted small">
+        The syllabus gives each CO a share of every test out of 100. It is converted to the paper&apos;s real total (the
+        sum of its question max marks) and compared with the marks you tagged to each CO.
+      </p>
+      {comps.length === 0 ? (
+        <p className="muted small">None of the syllabus components ({Object.keys(course.pattern).join(", ")}) are in the uploaded marks.</p>
+      ) : (
+        <>
+          {differs ? (
+            <div className="alert warn">Some COs differ from the syllabus by more than 1 mark (in red). Check the question COs above.</div>
+          ) : (
+            <div className="alert ok">The marks per CO match the syllabus (within 1 mark).</div>
+          )}
+          <div className="table-wrap">
+            <table className="grid compact split">
+              <thead>
+                <tr>
+                  <th>CO</th>
+                  {comps.map((c) => (
+                    <th key={c.comp}>
+                      {COMPONENT_LABEL[c.comp] ?? c.comp}
+                      <span className="muted small"> · out of {r1(c.total)}</span>
+                    </th>
+                  ))}
+                </tr>
+                <tr className="sub">
+                  <th />
+                  {comps.map((c) => (
+                    <th key={c.comp} className="muted small">
+                      syllabus → marks
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {cos.map((co) => (
+                  <tr key={co}>
+                    <td>
+                      <strong>CO{co}</strong>
+                    </td>
+                    {comps.map((c) => {
+                      const want = ((course.pattern[c.comp][co] ?? 0) * c.total) / 100;
+                      const have = c.got[co] ?? 0;
+                      const bad = !c.none && Math.abs(want - have) > 1;
+                      return (
+                        <td key={c.comp} className={`num ${bad ? "low" : ""}`}>
+                          {c.none ? "–" : `${r1(want)} → ${r1(have)}`}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+      {(comps.some((c) => c.partial) || skipped.length > 0) && (
+        <p className="muted small">
+          {comps
+            .filter((c) => c.none)
+            .map((c) => `${COMPONENT_LABEL[c.comp] ?? c.comp}: no question has a CO${theory ? "" : " (e.g. one total, or added to every CO)"}, so it is not checked. `)
+            .join("")}
+          {comps
+            .filter((c) => c.partial && !c.none)
+            .map((c) => `${COMPONENT_LABEL[c.comp] ?? c.comp}: some questions have no CO yet. `)
+            .join("")}
+          {skipped.length > 0 && `Not in the uploaded marks: ${skipped.map((c) => COMPONENT_LABEL[c] ?? c).join(", ")}.`}
+        </p>
+      )}
+    </section>
+  );
+}
+
 // Left / right arrows move between EP and ELA boxes, continuing onto the next row.
 function moveBetweenTargets(e: KeyboardEvent<HTMLInputElement>) {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -638,13 +951,20 @@ function moveBetweenTargets(e: KeyboardEvent<HTMLInputElement>) {
   next?.select();
 }
 
+const OTHER = "__other__";
+
 function SettingsCard({
   settings: s,
   update,
+  designers,
+  fromSyllabus,
 }: {
   settings: Settings;
   update: (p: Partial<Settings>) => void;
+  designers: string[];
+  fromSyllabus: boolean;
 }) {
+  const listed = designers.includes(s.faculty);
   const presets = [40, 50];
   const custom = !presets.includes(s.internal_weight);
   return (
@@ -652,6 +972,9 @@ function SettingsCard({
       <h2>
         <span className="step">3</span> Subject settings
       </h2>
+      {fromSyllabus && (
+        <p className="muted small">Filled in from the syllabus – check every value and change anything that is wrong.</p>
+      )}
       <div className="form">
         <label className="field">
           <span>Subject code</span>
@@ -671,7 +994,32 @@ function SettingsCard({
         </label>
         <label className="field wide">
           <span>Course faculty</span>
-          <input value={s.faculty} onChange={(e) => update({ faculty: e.target.value })} />
+          {designers.length > 0 ? (
+            <span className="combo">
+              <select
+                value={listed ? s.faculty : OTHER}
+                onChange={(e) => update({ faculty: e.target.value === OTHER ? "" : e.target.value })}
+                aria-label="Course faculty"
+              >
+                {designers.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+                <option value={OTHER}>Other staff – type the name</option>
+              </select>
+              {!listed && (
+                <input
+                  value={s.faculty}
+                  placeholder="Staff name"
+                  onChange={(e) => update({ faculty: e.target.value })}
+                  aria-label="Course faculty name"
+                />
+              )}
+            </span>
+          ) : (
+            <input value={s.faculty} onChange={(e) => update({ faculty: e.target.value })} />
+          )}
         </label>
         <label className="field">
           <span>Number of COs</span>
@@ -945,35 +1293,281 @@ function Results({
   );
 }
 
+function Charts({ result: r, settings: s, stale }: { result: ComputeResult; settings: Settings; stale: boolean }) {
+  return (
+    <section className="card">
+      <h2>
+        <span className="step">5</span> Charts
+      </h2>
+      {stale && <div className="alert warn">Settings changed – press Calculate again.</div>}
+      <div className={`charts ${r.has_terminal ? "" : "single"}`}>
+        <figure className="chart">
+          <figcaption>How many COs are attained</figcaption>
+          <Donut result={r} />
+        </figure>
+        {r.has_terminal && (
+          <figure className="chart wide">
+            <figcaption>Students who reached EP, per CO (% of {r.n} counted)</figcaption>
+            <EpBars result={r} settings={s} />
+          </figure>
+        )}
+      </div>
+      <StudentSplit result={r} settings={s} />
+    </section>
+  );
+}
+
+// Who reached EP and who did not, for one CO – the students behind the attained / not attained result.
+function StudentSplit({ result: r, settings: s }: { result: ComputeResult; settings: Settings }) {
+  const [co, setCo] = useState(1);
+  const [basis, setBasis] = useState<"ca" | "te">("ca");
+  const useTe = basis === "te" && r.has_terminal;
+  const i = Math.min(co, r.summary.length) - 1;
+  const rows = r.students.filter((st) => st.included).flatMap((st) => {
+    const pct = useTe ? st.te_pct[i] : st.pct[i];
+    if (pct === null || pct === undefined) return []; // absent for this CO
+    return [{ st, pct, met: useTe ? st.te_meets[i] : st.meets[i] }];
+  });
+  const met = rows.filter((x) => x.met);
+  const not = rows.filter((x) => !x.met).sort((a, b) => a.pct - b.pct);
+  const summary = r.summary[i];
+  const list = (items: typeof rows, empty: string) =>
+    items.length ? (
+      <ul className="people">
+        {items.map(({ st, pct }) => (
+          <li key={st.reg}>
+            <span className="reg">{st.reg}</span>
+            <span className="who">{st.name}</span>
+            <span className="muted small">{Number(pct.toFixed(1))}%</span>
+          </li>
+        ))}
+      </ul>
+    ) : (
+      <p className="muted small">{empty}</p>
+    );
+  return (
+    <div className="students">
+      <h3>Students behind each CO</h3>
+      <div className="row">
+        <label className="field inline">
+          <span>CO</span>
+          <select value={i + 1} onChange={(e) => setCo(Number(e.target.value))} aria-label="CO for the student lists">
+            {r.summary.map((c) => (
+              <option key={c.co} value={c.co}>
+                CO{c.co}
+                {c.outcome ? ` – ${c.outcome}` : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+        {r.has_terminal && (
+          <label className="field inline">
+            <span>Marks</span>
+            <select value={basis} onChange={(e) => setBasis(e.target.value as "ca" | "te")} aria-label="Marks for the student lists">
+              <option value="ca">Internal (CA)</option>
+              <option value="te">Terminal</option>
+            </select>
+          </label>
+        )}
+      </div>
+      <p className="muted small">
+        EP for CO{summary?.co} is {summary?.ep}%. A student reached it when their {useTe ? "terminal" : "internal"} marks
+        for this CO are {(useTe ? s.terminal_operator : s.operator) === ">=" ? "at or above" : "above"} that. {rows.length} students counted
+        {rows.length ? ` – ${met.length} reached (${Math.round((100 * met.length) / rows.length)}%), ${not.length} did not.` : "."}
+      </p>
+      <div className="split-lists">
+        <div>
+          <h4>
+            <span className="swatch ok" /> Reached EP – {met.length}
+          </h4>
+          {list(met, "Nobody reached EP.")}
+        </div>
+        <div>
+          <h4>
+            <span className="swatch bad" /> Did not reach EP – {not.length}
+          </h4>
+          {list(not, "Everybody reached EP.")}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Donut({ result: r }: { result: ComputeResult }) {
+  const done = r.summary.filter((c) => c.outcome);
+  const ok = done.filter((c) => c.outcome === "Attained");
+  const bad = done.filter((c) => c.outcome === "Not Attained");
+  if (!done.length)
+    return <p className="muted small chart-empty">Attained / not attained needs terminal marks. Upload them to see this chart.</p>;
+  const R = 80;
+  const r0 = 50;
+  const cx = 100;
+  const cy = 100;
+  const arc = (a0: number, a1: number) => {
+    const p = (a: number, rad: number) => [cx + rad * Math.sin(a), cy - rad * Math.cos(a)];
+    const large = a1 - a0 > Math.PI ? 1 : 0;
+    const [x0, y0] = p(a0, R);
+    const [x1, y1] = p(a1, R);
+    const [x2, y2] = p(a1, r0);
+    const [x3, y3] = p(a0, r0);
+    return `M${x0},${y0} A${R},${R} 0 ${large} 1 ${x1},${y1} L${x2},${y2} A${r0},${r0} 0 ${large} 0 ${x3},${y3} Z`;
+  };
+  const split = (2 * Math.PI * ok.length) / done.length;
+  const full = (n: number) => n === done.length;
+  return (
+    <div className="donut">
+      <svg viewBox="0 0 200 200" role="img" aria-label={`${ok.length} of ${done.length} COs attained`}>
+        {full(ok.length) || full(bad.length) ? (
+          <circle cx={cx} cy={cy} r={(R + r0) / 2} fill="none" strokeWidth={R - r0} className={full(ok.length) ? "ring-ok" : "ring-bad"} />
+        ) : (
+          <>
+            <path d={arc(0, split)} className="fill-ok" />
+            <path d={arc(split, 2 * Math.PI)} className="fill-bad" />
+          </>
+        )}
+        <text x={cx} y={cy + 4} textAnchor="middle" className="donut-big">
+          {ok.length}/{done.length}
+        </text>
+        <text x={cx} y={cy + 22} textAnchor="middle" className="donut-small">
+          COs attained
+        </text>
+      </svg>
+      <ul className="legend">
+        <li>
+          <span className="swatch ok" />
+          <strong>Attained – {ok.length}</strong>
+          <span className="muted small">{ok.map((c) => `CO${c.co}`).join(", ") || "none"}</span>
+        </li>
+        <li>
+          <span className="swatch bad" />
+          <strong>Not attained – {bad.length}</strong>
+          <span className="muted small">{bad.map((c) => `CO${c.co}`).join(", ") || "none"}</span>
+        </li>
+      </ul>
+    </div>
+  );
+}
+
+function EpBars({ result: r, settings: s }: { result: ComputeResult; settings: Settings }) {
+  const cos = r.summary;
+  const series = [
+    { key: "ca", label: "CA – students meeting EP", get: (c: (typeof cos)[number]) => c.ca_pct, cls: "fill-accent" },
+    { key: "te", label: "Terminal – students meeting EP", get: (c: (typeof cos)[number]) => c.te_pct, cls: "fill-accent2" },
+  ];
+  const W = 560;
+  const H = 260;
+  const left = 36;
+  const top = 16;
+  const bottom = 28;
+  const plotH = H - top - bottom;
+  const slot = (W - left - 8) / Math.max(cos.length, 1);
+  const bw = Math.min(30, (slot * 0.7) / series.length);
+  const y = (v: number) => top + plotH * (1 - v / 100);
+  const dp = s.decimals;
+  return (
+    <>
+      <svg viewBox={`0 0 ${W} ${H}`} className="bars" role="img" aria-label="Students meeting EP per CO">
+        {[0, 20, 40, 60, 80, 100].map((v) => (
+          <g key={v}>
+            <line x1={left} x2={W - 8} y1={y(v)} y2={y(v)} className="grid-line" />
+            <text x={left - 6} y={y(v) + 4} textAnchor="end" className="axis">
+              {v}
+            </text>
+          </g>
+        ))}
+        {cos.map((c, i) => {
+          const cx = left + slot * (i + 0.5);
+          return (
+            <g key={c.co}>
+              {series.map((sr, k) => {
+                const v = sr.get(c);
+                const x = cx - (bw * series.length) / 2 + k * bw;
+                if (v === null) return null;
+                return (
+                  <g key={sr.key}>
+                    <rect x={x + 1} y={y(v)} width={bw - 2} height={y(0) - y(v)} rx={2} className={sr.cls}>
+                      <title>{`CO${c.co} ${sr.label}: ${v.toFixed(dp)}%`}</title>
+                    </rect>
+                    <text x={x + bw / 2} y={y(v) - 4} textAnchor="middle" className="bar-label">
+                      {Number(v.toFixed(dp))}
+                    </text>
+                  </g>
+                );
+              })}
+              <text x={cx} y={H - 8} textAnchor="middle" className="axis strong-axis">
+                CO{c.co}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+      <ul className="legend row-legend">
+        {series.map((sr) => (
+          <li key={sr.key}>
+            <span className={`swatch ${sr.key === "ca" ? "accent" : "accent2"}`} />
+            {sr.label}
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 function Report({
   result: r,
   settings: s,
   stale,
+  busy,
   setPlan,
+  onExport,
 }: {
   result: ComputeResult;
   settings: Settings;
   stale: boolean;
+  busy: string;
   setPlan: (co: number, text: string) => void;
+  onExport: () => void;
 }) {
   const total = (c: ComputeResult["summary"][number]) =>
     s.ela_compare === "rounded" ? fmt(c.total_rounded, 0) : fmt(c.total, 2);
   const plan = (c: ComputeResult["summary"][number]) => s.action_plans[c.co] ?? c.action_plan;
-  const missing = r.summary.filter((c) => c.outcome === "Not Attained" && !plan(c).trim());
+  const notAttained = r.summary.filter((c) => c.outcome === "Not Attained");
+  const missing = notAttained.filter((c) => !plan(c).trim());
+  const [common, setCommon] = useState("");
   const yearSem = [s.academic_year, s.semester].filter(Boolean).join(" / ");
   return (
     <section className="card report-card">
       <div className="card-head no-print">
         <h2>
-          <span className="step">5</span> CO report
+          <span className="step">6</span> Remarks – steps to be taken
         </h2>
-        <button className="primary" onClick={() => window.print()} disabled={stale || missing.length > 0}>
-          Print report
-        </button>
+        <div className="btns">
+          <button onClick={() => window.print()} disabled={stale || missing.length > 0}>
+            Print report
+          </button>
+          <button className="primary" onClick={onExport} disabled={busy !== "" || stale}>
+            {busy === "export" ? "Preparing…" : "Download Excel"}
+          </button>
+        </div>
       </div>
+      {!r.has_terminal && <p className="muted small no-print">Outcomes appear once terminal marks are uploaded.</p>}
+      {notAttained.length > 0 && (
+        <label className="field no-print">
+          <span>Remarks for COs not attained ({notAttained.map((c) => `CO${c.co}`).join(", ")})</span>
+          <textarea
+            rows={3}
+            value={common}
+            onChange={(e) => {
+              setCommon(e.target.value);
+              notAttained.forEach((c) => setPlan(c.co, e.target.value));
+            }}
+            placeholder="Steps to be taken – fills the action plan of every CO not attained below"
+          />
+        </label>
+      )}
       {missing.length > 0 && (
         <div className="alert warn no-print">
-          Add an action plan for {missing.map((c) => `CO${c.co}`).join(", ")} (not attained) before printing.
+          Add remarks for {missing.map((c) => `CO${c.co}`).join(", ")} (not attained) before printing.
         </div>
       )}
       <datalist id="plan-options">
@@ -1051,7 +1645,8 @@ function Report({
                     list="plan-options"
                     value={plan(c)}
                     onChange={(e) => setPlan(c.co, e.target.value)}
-                    aria-label={`Action plan for CO${c.co}`}
+                    placeholder={c.outcome === "Not Attained" ? "Steps to be taken (required)" : "Remarks"}
+                    aria-label={`Remarks for CO${c.co}`}
                   />
                   <span className="print-only">{plan(c)}</span>
                 </td>

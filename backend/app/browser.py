@@ -10,6 +10,7 @@ from pyodide.ffi import to_js
 from .engine import Settings, compute
 from .parser import SheetFormatError, parse_workbook
 from .serialize import analysis_json, result_json, theory_analysis_json
+from .syllabus import parse_syllabus
 from .theory import FileIn, build_workbook, merge_files
 from .writer import build_output
 
@@ -59,3 +60,8 @@ def call_theory(kind: str, buffers, files_json: str, settings_json: str = "{}"):
         return to_js(build_output(book, merged.parsed, settings, result))
 
     return _guard(run)
+
+
+def call_syllabus(pages_json: str):
+    """Syllabus PDF: text pieces with positions, per page (extracted by pdf.js)."""
+    return _guard(lambda: json.dumps(parse_syllabus(json.loads(pages_json))))
