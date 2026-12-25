@@ -33,7 +33,7 @@ const fmt = (v: number | null | undefined, dp: number) =>
 
 const highestCo = (a: Analysis) => Math.max(0, ...a.detected_cos, ...a.terminal.map((q) => q.co ?? 0));
 
-function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp", fromSyllabus = false): Settings {
+function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp"): Settings {
   const num = Math.max(prev?.num_cos ?? 6, highestCo(a));
   const untagged: Record<string, number[]> = {};
   // TCP: assignments default to every CO. Theory: staff pick a CO for every question.
@@ -43,9 +43,9 @@ function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp
         course === "tcp" && /^(A\d|ASSIGN|SL)/i.test(q.component)
           ? Array.from({ length: num }, (_, i) => i + 1)
           : [];
-  // EP / ELA typed in the sheet's yellow table are used, unless they came from the syllabus.
+  // The marks sheet is the department's own calculation: its EP / ELA table wins over the syllabus.
   const keep = (list: (number | null)[] | undefined, sheet: Record<string, number>) =>
-    Array.from({ length: num }, (_, i) => (fromSyllabus ? list?.[i] : sheet[String(i + 1)] ?? list?.[i]) ?? null);
+    Array.from({ length: num }, (_, i) => sheet[String(i + 1)] ?? list?.[i] ?? null);
   return {
     subject_code: prev?.subject_code ?? "",
     subject_name: prev?.subject_name ?? "",
@@ -56,7 +56,7 @@ function defaultSettings(a: Analysis, prev?: Settings, course: CourseType = "tcp
     // Staff inputs: prefilled from the sheet's yellow table, otherwise left blank to be typed.
     ep_by_co: keep(prev?.ep_by_co, a.sheet_ep),
     ela: keep(prev?.ela, a.sheet_ela),
-    internal_weight: prev?.internal_weight ?? 40,
+    internal_weight: a.sheet_weight ?? prev?.internal_weight ?? 40,
     operator: prev?.operator ?? ">=",
     terminal_operator: prev?.terminal_operator ?? ">",
     decimals: prev?.decimals ?? 1,
@@ -78,17 +78,18 @@ function currentAcademicYear(d = new Date()): string {
 
 const effectiveCo = (s: Settings, letter: string, co: number | null) => s.co_override[letter] ?? co;
 
-const DEFAULT_WEIGHT: Partial<Record<CourseType, number>> = { theory: 40, tcp: 50 };
-
-/** Fill the subject settings from the chosen syllabus course. Everything stays editable. */
-function withSyllabus(s: Settings, c: SyllabusCourse, minCos = 0): Settings {
-  const num = Math.min(12, Math.max(minCos, ...c.cos.map((d) => d.co), 1));
+/** Fill the subject settings from the chosen syllabus course. Everything stays editable.
+ *  Values the marks sheet states itself (EP / ELA table, CA weight) win: the sheet is the department's calculation. */
+function withSyllabus(s: Settings, c: SyllabusCourse, a: Analysis | null): Settings {
+  const num = Math.min(12, Math.max(a ? highestCo(a) : 0, ...c.cos.map((d) => d.co), 1));
   const pick = (key: "ep" | "ela", list: (number | null)[]) =>
     Array.from({ length: num }, (_, i) => {
+      const sheet = a?.[key === "ep" ? "sheet_ep" : "sheet_ela"][String(i + 1)];
       const d = c.cos.find((x) => x.co === i + 1);
-      return d ? d[key] : list[i] ?? null;
+      return sheet ?? (d ? d[key] : list[i] ?? null);
     });
-  const weight = c.ca_weight ?? (c.course_type ? DEFAULT_WEIGHT[c.course_type] : undefined);
+  // No guess from the course type: a book listing states the split, otherwise the 40 / 60 default stays.
+  const weight = a?.sheet_weight ?? c.ca_weight;
   return {
     ...s,
     subject_code: c.code || s.subject_code,
@@ -182,7 +183,7 @@ export default function App() {
       chooseCourse(c.course_type);
       return; // marks are uploaded after this, and take the syllabus values then
     }
-    setSettings((s) => (s ? withSyllabus(s, c, analysis ? highestCo(analysis) : 0) : s));
+    setSettings((s) => (s ? withSyllabus(s, c, analysis) : s));
     if (result) setStale(true);
   }
 
@@ -203,7 +204,7 @@ export default function App() {
     const a = await run("analyze", () => analyze(f, sheet));
     if (a) {
       setAnalysis(a);
-      setSettings((prev) => fill(defaultSettings(a, prev ?? undefined, "tcp", !!pick), a, !prev));
+      setSettings((prev) => fill(defaultSettings(a, prev ?? undefined, "tcp"), a, !prev));
     } else {
       setAnalysis(null);
     }
@@ -223,7 +224,7 @@ export default function App() {
       setAnalysis(a);
       // Fill in what was guessed from each file name, so staff see and can change it.
       setTheoryFiles(list.map((f, i) => ({ ...f, component: f.component || a.files[i]?.component || "", sheet: f.sheet || a.files[i]?.sheet || "" })));
-      setSettings((prev) => fill(defaultSettings(a, prev ?? undefined, "theory", !!pick), a, !prev));
+      setSettings((prev) => fill(defaultSettings(a, prev ?? undefined, "theory"), a, !prev));
     } else {
       setAnalysis(null);
     }
@@ -231,7 +232,7 @@ export default function App() {
 
   // First settings for this course: take what the syllabus gives.
   function fill(s: Settings, a: Analysis, first: boolean) {
-    return pick && first ? withSyllabus(s, pick, highestCo(a)) : s;
+    return pick && first ? withSyllabus(s, pick, a) : s;
   }
 
   function update(patch: Partial<Settings>) {
@@ -379,7 +380,13 @@ export default function App() {
             <MismatchCard mismatch={mismatch} continued={continued} onContinue={() => setContinued(true)} />
           )}
           <SheetCheck analysis={analysis} settings={settings} update={update} theory={course === "theory"} />
-          <SettingsCard settings={settings} update={update} designers={pick?.designers ?? []} fromSyllabus={!!pick} />
+          <SettingsCard
+            settings={settings}
+            update={update}
+            designers={pick?.designers ?? []}
+            fromSyllabus={!!pick}
+            sheetNote={analysis ? sheetNote(analysis, pick) : ""}
+          />
           {pick && Object.keys(pick.pattern).length > 0 && (
             <SplitCheck analysis={analysis} settings={settings} course={pick} theory={course === "theory"} />
           )}
@@ -998,16 +1005,41 @@ function moveBetweenTargets(e: KeyboardEvent<HTMLInputElement>) {
 
 const OTHER = "__other__";
 
+/** The marks sheet's own EP / ELA table and CA weight are used when present; tell staff, and where the syllabus differs. */
+function sheetNote(a: Analysis, c: SyllabusCourse | null): string {
+  const has = [
+    Object.keys(a.sheet_ep).length || Object.keys(a.sheet_ela).length ? "EP / ELA" : "",
+    a.sheet_weight !== null ? `CA / terminal weights ${a.sheet_weight} / ${100 - a.sheet_weight}` : "",
+  ].filter(Boolean);
+  if (!has.length) return "";
+  const out: string[] = [];
+  for (const d of c?.cos ?? []) {
+    const ep = a.sheet_ep[String(d.co)];
+    const ela = a.sheet_ela[String(d.co)];
+    if (ep !== undefined && d.ep !== null && ep !== d.ep) out.push(`CO${d.co} EP ${ep} (syllabus ${d.ep})`);
+    if (ela !== undefined && d.ela !== null && ela !== d.ela) out.push(`CO${d.co} ELA ${ela} (syllabus ${d.ela})`);
+  }
+  const w = a.sheet_weight;
+  if (w !== null && c?.ca_weight != null && w !== c.ca_weight)
+    out.push(`weights ${w} / ${100 - w} (syllabus ${c.ca_weight} / ${100 - c.ca_weight})`);
+  return (
+    `The marks sheet has its own ${has.join(" and ")} – these are used.` +
+    (out.length ? ` The syllabus says otherwise: ${out.join(" · ")}.` : "")
+  );
+}
+
 function SettingsCard({
   settings: s,
   update,
   designers,
   fromSyllabus,
+  sheetNote,
 }: {
   settings: Settings;
   update: (p: Partial<Settings>) => void;
   designers: string[];
   fromSyllabus: boolean;
+  sheetNote: string;
 }) {
   const listed = designers.includes(s.faculty);
   const presets = [40, 50];
@@ -1020,6 +1052,7 @@ function SettingsCard({
       {fromSyllabus && (
         <p className="muted small">Filled in from the syllabus – check every value and change anything that is wrong.</p>
       )}
+      {sheetNote && <div className="alert info">{sheetNote}</div>}
       <div className="form">
         <label className="field">
           <span>Subject code</span>

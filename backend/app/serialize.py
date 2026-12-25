@@ -31,6 +31,7 @@ def analysis_json(p: ParsedSheet) -> dict:
                      for q in p.terminal_questions],
         "sheet_ep": p.sheet_ep,
         "sheet_ela": p.sheet_ela,
+        "sheet_weight": p.sheet_weight,
     }
 
 

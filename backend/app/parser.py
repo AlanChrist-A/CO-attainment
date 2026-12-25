@@ -87,6 +87,7 @@ class ParsedSheet:
     terminal_absent: np.ndarray | None = None
     sheet_ep: dict[int, float] = field(default_factory=dict)  # EP/ELA table in the sheet
     sheet_ela: dict[int, float] = field(default_factory=dict)
+    sheet_weight: float | None = None  # internal (CA) weight % written in the sheet, e.g. "CA - 0.4 wt"
     removed: np.ndarray | None = None  # bool per student: has NA placeholders
 
     @property
@@ -169,6 +170,21 @@ def _find_targets(grid, start: int) -> tuple[dict[int, float], dict[int, float]]
                 ela[k] = x
         return ep, ela
     return {}, {}
+
+
+# "Direct CO Attainment in % (CA - 0.4 wt)", "CA (40%)": the weight the sheet itself uses for internals.
+_WEIGHT_RE = re.compile(r"\bCA\b[^0-9]{0,12}?(\d*\.\d+|\d{1,3})\s*(%|WT\b)", re.I)
+
+
+def _find_weight(grid, start: int) -> float | None:
+    for row in grid[start:]:
+        for v in row:
+            if isinstance(v, str) and (m := _WEIGHT_RE.search(v)):
+                w = float(m.group(1))
+                w = w * 100 if w <= 1 else w
+                if 0 < w < 100:
+                    return round(w, 2)
+    return None
 
 
 def _load_grids_openpyxl(data: bytes) -> tuple[list[str], dict[str, list[list]]]:
@@ -618,6 +634,7 @@ def parse_grid(grid: list[list], sheet: str, sheet_names: list[str]) -> ParsedSh
                                     + ", ".join(untagged)))
 
     sheet_ep, sheet_ela = _find_targets(grid, rows[-1] + 1)
+    sheet_weight = _find_weight(grid, rows[-1] + 1)
 
     return ParsedSheet(
         sheet=sheet, sheet_names=sheet_names, component_row=comp_row, co_row=co_row,
@@ -625,5 +642,5 @@ def parse_grid(grid: list[list], sheet: str, sheet_names: list[str]) -> ParsedSh
         regs=regs, names=names, rows=rows, marks=marks, absent=absent_arr,
         issues=issues, ignored=ignored, terminal_questions=terminal,
         terminal_marks=term_marks, terminal_absent=term_absent,
-        sheet_ep=sheet_ep, sheet_ela=sheet_ela, removed=removed,
+        sheet_ep=sheet_ep, sheet_ela=sheet_ela, sheet_weight=sheet_weight, removed=removed,
     )

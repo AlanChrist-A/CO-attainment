@@ -16,6 +16,7 @@ export type Analysis = {
   terminal: Question[];
   sheet_ep: Record<string, number>;
   sheet_ela: Record<string, number>;
+  sheet_weight: number | null; // internal (CA) weight the sheet itself uses, e.g. "CA - 0.4 wt"
 };
 
 export type CourseType = "tcp" | "theory" | "practical" | "audit";
